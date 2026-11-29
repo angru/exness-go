@@ -146,6 +146,61 @@ func TestWaitPendingDeadline(t *testing.T) {
 	}
 }
 
+func TestWaitCanceledBetweenPolls(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstRead := make(chan struct{})
+	reads := 0
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gateway.example" {
+			return discoveryResponse(), nil
+		}
+		reads++
+		close(firstRead)
+		return response(200, string(readFixture(t, "operation_pending"))), nil
+	})
+	ref := OperationReference{"789", "synthetic-operation-1"}
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: time.Minute, PollInterval: time.Minute})
+		result <- err
+	}()
+	awaitSignal(t, firstRead)
+	// Let the caller consume the pending response and enter its long poll delay.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	err := awaitError(t, result)
+	var transport *TransportError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &transport) {
+		t.Fatalf("lost caller cancellation: %v", err)
+	}
+	if reads != 1 {
+		t.Fatalf("sent another poll after cancellation: %d", reads)
+	}
+}
+
+func TestWaitCallerAndInternalDeadlines(t *testing.T) {
+	reads := 0
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gateway.example" {
+			return discoveryResponse(), nil
+		}
+		reads++
+		return response(200, string(readFixture(t, "operation_pending"))), nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ref := OperationReference{"789", "synthetic-operation-1"}
+	_, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: 100 * time.Millisecond, PollInterval: time.Minute})
+	var timeout *OperationWaitTimeoutError
+	if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost internal timeout with caller deadline: %v", err)
+	}
+	if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.Status != OperationPending || timeout.Attempts != 1 || reads != 1 {
+		t.Fatalf("lost wait state or polled again: timeout=%+v reads=%d", timeout, reads)
+	}
+}
+
 func TestWaitReadErrorsStop(t *testing.T) {
 	for _, failure := range []string{"404", "429", "transport", "key", "id"} {
 		t.Run(failure, func(t *testing.T) {
