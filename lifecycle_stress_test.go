@@ -215,3 +215,121 @@ func TestLifecycleConcurrentStreamShutdown(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleCloseDuringConcurrentRESTAndStreams(t *testing.T) {
+	for cycle := range lifecycleRounds {
+		t.Run(fmt.Sprint(cycle), func(t *testing.T) {
+			restReady := make(chan struct{}, lifecycleWorkers)
+			streamReady := make(chan struct{}, lifecycleWorkers)
+			streamClosed := make(chan struct{}, lifecycleWorkers)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			var requests atomic.Int32
+			body := readFixture(t, "account")
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch r.URL.Path {
+				case "/v1/trading/access-point":
+					_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host, "account_id": "123456"})
+				case "/v1/server-events/accounts/123456/ws/ticks":
+					conn, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.CloseNow()
+					defer func() { streamClosed <- struct{}{} }()
+					if _, _, err := conn.Read(r.Context()); err != nil {
+						return
+					}
+					if err := writeTick(r.Context(), conn); err != nil {
+						t.Error(err)
+						return
+					}
+					<-conn.CloseRead(r.Context()).Done()
+				default:
+					restReady <- struct{}{}
+					select {
+					case <-release:
+						_, _ = w.Write(body)
+					case <-r.Context().Done():
+					}
+				}
+			}))
+			defer server.Close()
+			c := tlsClient(t, server, 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var workers sync.WaitGroup
+			defer func() { cancel(); c.Close(); unblock(); workers.Wait() }()
+			if _, err := c.Discover(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			restResults := make(chan error, lifecycleWorkers)
+			streamResults := make(chan error, lifecycleWorkers)
+			for range lifecycleWorkers {
+				workers.Go(func() {
+					account, err := c.GetAccount(ctx)
+					if err == nil && account.AccountID != "123456" {
+						err = errors.New("wrong account")
+					}
+					restResults <- err
+				})
+				workers.Go(func() {
+					var outcome error
+					for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, StreamOptions{}) {
+						if err != nil {
+							outcome = err
+							break
+						}
+						if event.Tick != nil {
+							streamReady <- struct{}{}
+						}
+					}
+					streamResults <- outcome
+				})
+			}
+			for range lifecycleWorkers {
+				awaitSignal(t, restReady)
+				awaitSignal(t, streamReady)
+			}
+			closeDone := make(chan struct{})
+			go func() {
+				c.Close()
+				close(closeDone)
+			}()
+			awaitSignal(t, closeDone)
+			for range lifecycleWorkers {
+				if err := awaitError(t, streamResults); !errors.Is(err, context.Canceled) {
+					t.Fatalf("close lost stream cancellation: %v", err)
+				}
+				awaitSignal(t, streamClosed)
+			}
+			assertNoStreamSessions(t, c)
+			before := requests.Load()
+			if _, err := c.GetAccount(ctx); err == nil {
+				t.Fatal("closed client accepted REST request")
+			}
+			streamRejected := false
+			for _, err := range c.StreamTicks(ctx, []string{"EURUSD"}, StreamOptions{}) {
+				if err == nil {
+					t.Fatal("closed client accepted stream")
+				}
+				streamRejected = true
+			}
+			if !streamRejected {
+				t.Fatal("closed client did not reject stream")
+			}
+			if requests.Load() != before {
+				t.Fatal("closed client sent a new request")
+			}
+			unblock()
+			for range lifecycleWorkers {
+				if err := awaitError(t, restResults); err != nil {
+					t.Fatalf("in-flight REST request: %v", err)
+				}
+			}
+			workers.Wait()
+		})
+	}
+}
