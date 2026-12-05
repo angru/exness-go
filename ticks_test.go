@@ -341,15 +341,41 @@ func TestTickCancellationAndClientClose(t *testing.T) {
 
 func TestTickMessageLimitAndSlowConsumer(t *testing.T) {
 	t.Run("limit", func(t *testing.T) {
+		const limit = 1024
+		const tick = `{"instrument":"EURUSD","bid":1.2}`
+		atLimit := tick + strings.Repeat(" ", limit-len(tick))
+		var connections atomic.Int32
 		c := tickTestClient(t, func(ctx context.Context, conn *websocket.Conn, _ string) {
-			_ = conn.Write(ctx, websocket.MessageText, []byte(strings.Repeat("x", 2048)))
+			connections.Add(1)
+			for _, message := range []string{atLimit, atLimit + " "} {
+				if err := conn.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
+					t.Errorf("write %d-byte tick: %v", len(message), err)
+					return
+				}
+			}
 			<-conn.CloseRead(ctx).Done()
 		})
-		for _, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, TickStreamOptions{MaxMessageBytes: 1024, MaxReconnects: 2}) {
-			var closed *StreamClosed
-			if !errors.As(err, &closed) || closed.Code != 1009 {
-				t.Fatalf("size limit: %v", err)
+		ticks, failures := 0, 0
+		for event, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, TickStreamOptions{MaxMessageBytes: limit, MaxReconnects: 2}) {
+			if event.Gap != nil {
+				t.Error("message size limit produced a gap")
+				continue
 			}
+			if err != nil {
+				failures++
+				var closed *StreamClosed
+				if ticks != 1 || event.Tick != nil || !errors.As(err, &closed) || closed.Code != 1009 {
+					t.Fatalf("expected close code 1009 after one tick, got %v after %d ticks", err, ticks)
+				}
+				continue
+			}
+			if event.Tick == nil || event.Tick.Bid == nil || *event.Tick.Bid != 1.2 {
+				t.Fatalf("expected tick at size limit, got %+v", event)
+			}
+			ticks++
+		}
+		if count := connections.Load(); ticks != 1 || failures != 1 || count != 1 {
+			t.Fatalf("got %d ticks, %d errors, and %d connections; want one of each", ticks, failures, count)
 		}
 	})
 	t.Run("slow", func(t *testing.T) {
