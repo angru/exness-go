@@ -26,7 +26,7 @@ type AccountStateEvent struct {
 type InstrumentEvent struct {
 	EventType string               `json:"event_type"`
 	EventTime time.Time            `json:"event_time"`
-	Action    string               `json:"action"` // new, upd or del; payload contains full conditions.
+	Action    string               `json:"action"` // new and upd carry full conditions; del signals removal from the caller's cache.
 	Payload   InstrumentConditions `json:"payload"`
 }
 
