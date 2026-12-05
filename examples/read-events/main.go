@@ -28,6 +28,9 @@ func run(ctx context.Context) error {
 	if kind == "" {
 		kind = "account_state"
 	}
+	if kind != "account_state" && kind != "instruments" && kind != "hmr" {
+		return errors.New("EXN_STREAM must be account_state, instruments or hmr")
+	}
 	rawNames := os.Getenv("EXN_INSTRUMENTS")
 	if rawNames == "" {
 		rawNames = "EURUSD"
@@ -35,6 +38,7 @@ func run(ctx context.Context) error {
 	names := strings.Split(rawNames, ",")
 	options := exness.ServerStreamOptions{MaxReconnects: 3}
 	gap := func() { fmt.Println("Gap: invalidate cached state; see README.md for recovery rules.") }
+	defer fmt.Println("Stream ended: cached state is no longer current.")
 	switch kind {
 	case "account_state":
 		for event, err := range client.StreamAccountState(ctx, options) {
@@ -79,10 +83,7 @@ func run(ctx context.Context) error {
 				fmt.Printf("HMR: upsert %d periods, remove IDs %v from latest baseline.\n", len(event.Update.UpsertedPeriods), event.Update.RemovedPeriodIDs)
 			}
 		}
-	default:
-		return errors.New("EXN_STREAM must be account_state, instruments or hmr")
 	}
-	fmt.Println("Stream ended: cached state is no longer current.")
 	return nil
 }
 
