@@ -47,7 +47,7 @@ func TestBadPaginationAndEarlyStop(t *testing.T) {
 		calls := 0
 		get := func() (*HistoryPage[int], error) { calls++; return page, nil }
 		found := false
-		for _, err := range iterate(get, func(string) (*HistoryPage[int], error) { return get() }) {
+		for _, err := range iterate(nil, get, func(string) (*HistoryPage[int], error) { return get() }) {
 			if err != nil {
 				found = true
 			}
@@ -57,6 +57,7 @@ func TestBadPaginationAndEarlyStop(t *testing.T) {
 		}
 	}
 	for range iterate(
+		nil,
 		func() (*HistoryPage[int], error) { return &HistoryPage[int]{Items: []int{1}, NextCursor: &cursor}, nil },
 		func(string) (*HistoryPage[int], error) { t.Fatal("iterator fetched after early stop"); return nil, nil },
 	) {

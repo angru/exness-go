@@ -158,6 +158,77 @@ func TestPaginationBothResources(t *testing.T) {
 	}
 }
 
+func TestPaginationResumesFromCursor(t *testing.T) {
+	for _, tt := range []struct {
+		kind       string
+		nextCursor string
+	}{
+		{"orders", "opaque+/= &%?Ж"},
+		{"deals", "next-page"},
+	} {
+		for _, repeated := range []bool{true, false} {
+			name := "new"
+			cursor := "saved-page"
+			wantCalls, wantRows, wantErrors := 2, 1, 0
+			if repeated {
+				name = "repeated"
+				cursor = tt.nextCursor
+				wantCalls, wantRows, wantErrors = 1, 0, 1
+			}
+			t.Run(tt.kind+"/"+name, func(t *testing.T) {
+				calls := 0
+				c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "gateway.example" {
+						return discoveryResponse(), nil
+					}
+					calls++
+					if calls > wantCalls {
+						t.Fatal("unexpected history request")
+					}
+					wantCursor := cursor
+					if calls == 2 {
+						wantCursor = tt.nextCursor
+					}
+					params := r.URL.Query()
+					if params.Get("cursor") != wantCursor || params.Get("limit") != "20" || len(params) != 2 {
+						t.Fatalf("unexpected history query: %v", params)
+					}
+					if calls == 1 {
+						return response(200, string(readFixture(t, tt.kind))), nil
+					}
+					return response(200, `{"items":[],"has_more":false}`), nil
+				})
+				ctx := context.Background()
+				query := HistoryQuery{Cursor: &cursor, Limit: 20}
+				rows, failures := 0, 0
+				record := func(err error) {
+					if err == nil {
+						rows++
+						return
+					}
+					var protocol *ProtocolError
+					if !errors.As(err, &protocol) {
+						t.Fatalf("expected protocol error, got %v", err)
+					}
+					failures++
+				}
+				if tt.kind == "orders" {
+					for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
+						record(err)
+					}
+				} else {
+					for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
+						record(err)
+					}
+				}
+				if calls != wantCalls || rows != wantRows || failures != wantErrors {
+					t.Fatalf("calls=%d rows=%d errors=%d, want %d/%d/%d", calls, rows, failures, wantCalls, wantRows, wantErrors)
+				}
+			})
+		}
+	}
+}
+
 func TestHTTPFailuresNoRedirectOrRetry(t *testing.T) {
 	for _, status := range []int{302, 401, 403, 429, 503} {
 		calls := 0

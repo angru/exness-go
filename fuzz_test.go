@@ -186,7 +186,7 @@ func FuzzPagination(f *testing.F) {
 			return &HistoryPage[int]{Items: []int{index}, NextCursor: &cursor, HasMore: &more}, nil
 		}
 		rows, failures := 0, 0
-		for item, err := range iterate(page, func(string) (*HistoryPage[int], error) { return page() }) {
+		for item, err := range iterate(nil, page, func(string) (*HistoryPage[int], error) { return page() }) {
 			if err != nil {
 				var protocol *ProtocolError
 				if !errors.As(err, &protocol) {
