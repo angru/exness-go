@@ -133,10 +133,13 @@ func (c *Client) GetDealsHistory(ctx context.Context, query DealHistoryQuery) (*
 	return &result, nil
 }
 
-func iterate[T any](first func() (*HistoryPage[T], error), following func(string) (*HistoryPage[T], error)) iter.Seq2[T, error] {
+func iterate[T any](initialCursor *string, first func() (*HistoryPage[T], error), following func(string) (*HistoryPage[T], error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
-		page, err := first()
 		seen := make(map[string]bool)
+		if initialCursor != nil {
+			seen[*initialCursor] = true
+		}
+		page, err := first()
 		var zero T
 		for {
 			if err != nil {
@@ -168,6 +171,7 @@ func iterate[T any](first func() (*HistoryPage[T], error), following func(string
 // IterOrdersHistory lazily yields rows and at most one error, then stops.
 func (c *Client) IterOrdersHistory(ctx context.Context, query OrderHistoryQuery) iter.Seq2[OrderHistoryItem, error] {
 	return iterate(
+		query.Cursor,
 		func() (*HistoryPage[OrderHistoryItem], error) { return c.GetOrdersHistory(ctx, query) },
 		func(cursor string) (*HistoryPage[OrderHistoryItem], error) {
 			return c.GetOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: HistoryQuery{Cursor: &cursor, Limit: query.Limit}})
@@ -178,6 +182,7 @@ func (c *Client) IterOrdersHistory(ctx context.Context, query OrderHistoryQuery)
 // IterDealsHistory lazily yields rows and at most one error, then stops.
 func (c *Client) IterDealsHistory(ctx context.Context, query DealHistoryQuery) iter.Seq2[DealHistoryItem, error] {
 	return iterate(
+		query.Cursor,
 		func() (*HistoryPage[DealHistoryItem], error) { return c.GetDealsHistory(ctx, query) },
 		func(cursor string) (*HistoryPage[DealHistoryItem], error) {
 			return c.GetDealsHistory(ctx, DealHistoryQuery{HistoryQuery: HistoryQuery{Cursor: &cursor, Limit: query.Limit}})
