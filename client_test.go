@@ -111,6 +111,48 @@ func TestReadWorkflowsAndCachedDiscovery(t *testing.T) {
 	}
 }
 
+func TestGetAccountResponseSizeLimit(t *testing.T) {
+	const limit = 16 << 20
+	accountJSON := string(readFixture(t, "account"))
+	padded := accountJSON + strings.Repeat(" ", limit+1-len(accountJSON))
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"at_limit", limit},
+		{"one_byte_over", limit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Host + r.URL.Path {
+				case "gateway.example/v1/trading/access-point":
+					return discoveryResponse(), nil
+				case "account.example/v1/configuration/accounts/123456/account":
+					return response(http.StatusOK, padded[:tc.size]), nil
+				default:
+					t.Fatal("unexpected request")
+					return nil, nil
+				}
+			})
+
+			account, err := c.GetAccount(context.Background())
+			if tc.size > limit {
+				var protocolErr *ProtocolError
+				if !errors.As(err, &protocolErr) || protocolErr.Message != "API response exceeds 16 MiB" {
+					t.Fatalf("GetAccount error = %v, want ProtocolError for an oversized response", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if account == nil || account.AccountID != "123456" {
+				t.Fatal("GetAccount did not decode the expected account")
+			}
+		})
+	}
+}
+
 func TestPaginationBothResources(t *testing.T) {
 	for _, kind := range []string{"orders", "deals"} {
 		t.Run(kind, func(t *testing.T) {
