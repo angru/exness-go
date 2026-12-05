@@ -264,11 +264,13 @@ go build ./...
 
 CI checks formatting, vet, race-enabled tests and build on Go 1.26 and 1.27.
 Native fuzz targets cover exact decimal arithmetic/JSON, key parsing, HTTPS origins,
-cursor encoding/signing and pagination termination. Seeds run with ordinary tests;
-CI also fuzzes each target for five seconds on Go 1.27. To explore longer locally:
+cursor encoding/signing, pagination termination and decoding. The decoder targets
+are `FuzzRESTResponses`, `FuzzWebSocketMessages` and `FuzzDecoderSequences`.
+Seeds run with ordinary tests. CI also fuzzes each target for five seconds on
+Go 1.27. To run the REST decoder target locally with the same time limit, use:
 
 ```sh
-go test -run '^$' -fuzz '^FuzzDecimal$' -fuzztime 1m -parallel 2 .
+go test -run '^$' -fuzz '^FuzzRESTResponses$' -fuzztime 5s -parallel 2 .
 ```
 
 Tests use synthetic keys, mocked RoundTrippers and loopback HTTPS servers with
