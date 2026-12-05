@@ -23,6 +23,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer client.Close()
+	defer fmt.Println("Stream ended: cached state is no longer current.")
 	for event, err := range client.StreamTrading(ctx, exness.TradingStreamOptions{MaxReconnects: 3}) {
 		if err != nil {
 			return err
@@ -41,7 +42,6 @@ func run(ctx context.Context) error {
 			fmt.Printf("Transaction status=%s; changed orders=%d, positions=%d, deals=%d\n", status, len(transaction.Payload.Orders), len(transaction.Payload.Positions), len(transaction.Payload.Deals))
 		}
 	}
-	fmt.Println("Stream ended: cached state is no longer current.")
 	return nil
 }
 
