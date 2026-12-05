@@ -56,7 +56,13 @@ func run(ctx context.Context) error {
 				gap()
 				continue
 			}
-			fmt.Printf("Instrument %s: %s (full conditions; del removes cached instrument).\n", event.Instrument.Payload.Instrument, event.Instrument.Action)
+			instrument := event.Instrument
+			switch instrument.Action {
+			case "del":
+				fmt.Printf("Instrument %s: del (remove from cache).\n", instrument.Payload.Instrument)
+			case "new", "upd":
+				fmt.Printf("Instrument %s: %s (event contains full conditions).\n", instrument.Payload.Instrument, instrument.Action)
+			}
 		}
 	case "hmr":
 		for event, err := range client.StreamHMR(ctx, names, options) {
