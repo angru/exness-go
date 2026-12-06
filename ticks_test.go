@@ -343,6 +343,48 @@ func TestTickCancellationAndClientClose(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("close-backoff", func(t *testing.T) {
+		ctx := tickContext(t)
+		var requests atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/trading/access-point" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host, "account_id": "123456"})
+				return
+			}
+			requests.Add(1)
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.CloseNow()
+			_, _, _ = conn.Read(ctx)
+		}))
+		t.Cleanup(server.Close)
+		c := tlsClient(t, server, time.Second)
+		gap := make(chan struct{}, 1)
+		result := make(chan error, 1)
+		go func() {
+			options := TickStreamOptions{MaxReconnects: 1, ReconnectDelay: 30 * time.Second}
+			var terminalErr error
+			for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, options) {
+				if event.Gap != nil {
+					gap <- struct{}{}
+				}
+				terminalErr = err
+			}
+			result <- terminalErr
+		}()
+		awaitSignal(t, gap)
+		c.Close()
+		if err := awaitError(t, result); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation during reconnect delay: %v", err)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("WebSocket requests = %d, want 1", got)
+		}
+	})
 }
 
 func TestTickMessageLimitAndSlowConsumer(t *testing.T) {
