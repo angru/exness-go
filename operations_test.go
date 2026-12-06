@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -147,36 +148,36 @@ func TestWaitPendingDeadline(t *testing.T) {
 }
 
 func TestWaitCanceledBetweenPolls(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	firstRead := make(chan struct{})
-	reads := 0
-	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "gateway.example" {
-			return discoveryResponse(), nil
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pending := string(readFixture(t, "operation_pending"))
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			reads++
+			return response(200, pending), nil
+		})
+		ref := OperationReference{"789", "synthetic-operation-1"}
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: time.Minute, PollInterval: time.Minute})
+			result <- err
+		}()
+		// The pending response has been processed and the poll timer is blocking the waiter.
+		synctest.Wait()
+		cancel()
+		err := <-result
+		var transport *TransportError
+		if !errors.Is(err, context.Canceled) || !errors.As(err, &transport) {
+			t.Fatalf("lost caller cancellation: %v", err)
 		}
-		reads++
-		close(firstRead)
-		return response(200, string(readFixture(t, "operation_pending"))), nil
+		if reads != 1 {
+			t.Fatalf("status requests = %d, want 1", reads)
+		}
 	})
-	ref := OperationReference{"789", "synthetic-operation-1"}
-	result := make(chan error, 1)
-	go func() {
-		_, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: time.Minute, PollInterval: time.Minute})
-		result <- err
-	}()
-	awaitSignal(t, firstRead)
-	// Let the caller consume the pending response and enter its long poll delay.
-	time.Sleep(10 * time.Millisecond)
-	cancel()
-	err := awaitError(t, result)
-	var transport *TransportError
-	if !errors.Is(err, context.Canceled) || !errors.As(err, &transport) {
-		t.Fatalf("lost caller cancellation: %v", err)
-	}
-	if reads != 1 {
-		t.Fatalf("sent another poll after cancellation: %d", reads)
-	}
 }
 
 func TestWaitCallerAndInternalDeadlines(t *testing.T) {
