@@ -35,7 +35,46 @@ func load(dir string, files []string, imp types.Importer) (*types.Package, error
 		}
 		syntax = append(syntax, f)
 	}
+	return checkPackage(fset, syntax, imp)
+}
+
+func checkPackage(fset *token.FileSet, syntax []*ast.File, imp types.Importer) (*types.Package, error) {
 	conf := types.Config{Importer: imp}
+	info := types.Info{Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object)}
+	pkg, err := conf.Check(packagePath, fset, syntax, &info)
+	if err != nil {
+		return nil, err
+	}
+
+	// Normalize parameter names by position so that type strings for constraints,
+	// fields and methods are stable across renames.
+	names := make(map[types.Object]string)
+	addParams := func(params *types.TypeParamList) {
+		for i := 0; i < params.Len(); i++ {
+			// This spelling cannot collide with an identifier in the source.
+			names[params.At(i).Obj()] = fmt.Sprintf("$%d", i)
+		}
+	}
+	for _, obj := range info.Defs {
+		switch obj := obj.(type) {
+		case *types.TypeName:
+			if named, ok := obj.Type().(*types.Named); ok {
+				addParams(named.TypeParams())
+			}
+		case *types.Func:
+			addParams(obj.Signature().RecvTypeParams())
+		}
+	}
+	if len(names) == 0 {
+		return pkg, nil
+	}
+	for _, idents := range []map[*ast.Ident]types.Object{info.Defs, info.Uses} {
+		for ident, obj := range idents {
+			if name, ok := names[obj]; ok {
+				ident.Name = name
+			}
+		}
+	}
 	return conf.Check(packagePath, fset, syntax, nil)
 }
 
@@ -133,6 +172,17 @@ func compare(old, cur *types.Package) []string {
 		at, aok := a.(*types.TypeName)
 		bt, bok := b.(*types.TypeName)
 		if aok && bok && !at.IsAlias() && !bt.IsAlias() {
+			ap, bp := at.Type().(*types.Named).TypeParams(), bt.Type().(*types.Named).TypeParams()
+			if ap.Len() != bp.Len() {
+				issues = append(issues, name+": type parameter count changed")
+			} else {
+				for i := 0; i < ap.Len(); i++ {
+					before, after := typeText(ap.At(i).Constraint()), typeText(bp.At(i).Constraint())
+					if before != after {
+						issues = append(issues, fmt.Sprintf("%s: type parameter %d constraint changed: %s -> %s", name, i+1, before, after))
+					}
+				}
+			}
 			as, asok := at.Type().Underlying().(*types.Struct)
 			bs, bsok := bt.Type().Underlying().(*types.Struct)
 			if asok && bsok {
