@@ -335,6 +335,35 @@ func TestCancellationRefreshAndClose(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCacheSurvivesFailedRefresh(t *testing.T) {
+	const originalHost = "https://account.example"
+	calls := 0
+	c := makeClient(t, func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return discoveryResponse(), nil
+		}
+		return response(http.StatusOK, `{"access_point":"https://other.example","account_id":"99"}`), nil
+	})
+
+	ctx := t.Context()
+	if host, err := c.Discover(ctx, false); err != nil || host != originalHost {
+		t.Fatalf("initial Discover = %q, %v; want %q and no error", host, err, originalHost)
+	}
+
+	var protocol *ProtocolError
+	if _, err := c.Discover(ctx, true); !errors.As(err, &protocol) {
+		t.Fatalf("Discover refresh error = %v, want ProtocolError", err)
+	}
+
+	if host, err := c.Discover(ctx, false); err != nil || host != originalHost {
+		t.Errorf("cached Discover = %q, %v; want %q and no error", host, err, originalHost)
+	}
+	if calls != 2 {
+		t.Errorf("discovery made %d HTTP requests, want 2", calls)
+	}
+}
+
 func TestConcurrentDiscoveryIsCached(t *testing.T) {
 	var calls atomic.Int32
 	c := makeClient(t, func(r *http.Request) (*http.Response, error) { calls.Add(1); return discoveryResponse(), nil })
