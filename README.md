@@ -384,7 +384,8 @@ from that transport. Live Exness interoperability remains unverified; tests use 
 TLS servers for signatures, subscriptions, reconnection, cancellation, ping/pong,
 slow consumers, message limits, certificate validation and handshake deadlines.
 
-See [ROADMAP.md](ROADMAP.md) for planned work without a live account. SDK code is
+See [ROADMAP.md](ROADMAP.md) for completed offline milestones and live Exness
+interoperability checks deferred until a test account is available. SDK code is
 available under the [MIT license](LICENSE). The public RFC 8032 test key is
 attributed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
