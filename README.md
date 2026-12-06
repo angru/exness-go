@@ -466,9 +466,8 @@ for event, err := range client.StreamHMR(ctx, []string{"EURUSD"}, exness.ServerS
 `AccountState` or `Gap`. `StreamInstruments(ctx, names, options)` yields
 `InstrumentStreamEvent` with either `Instrument` or `Gap`. `StreamHMR` yields
 `HmrStreamEvent` with exactly one `Snapshot`, `Update` or `Gap` on success.
-`ServerStreamOptions` and `ServerStreamGap` alias the tick equivalents. Break or
-cancel the context to close a stream. Run an example with the four `EXN_*`
-variables already configured:
+`ServerStreamOptions` and `ServerStreamGap` alias the tick equivalents. Run an
+example with the four `EXN_*` variables already configured:
 
 ```sh
 EXN_STREAM=account_state go run ./examples/read-events
@@ -479,8 +478,9 @@ EXN_STREAM=hmr EXN_INSTRUMENTS=EURUSD,XAUUSD go run ./examples/read-events
 Each call opens a dedicated `/ws/events` connection with one subscription and a
 fresh request ID. Multiple concurrent calls consume multiple server connections;
 check `GetLimits` / `get_limits` when choosing concurrency. These methods do not
-multiplex subscriptions or change instrument lists mid-connection. Close the
-iterator to unsubscribe by closing its connection; open a new stream to change
+multiplex subscriptions or change instrument lists mid-connection. To end a
+subscription and release its connection, exit the `range` loop with `break` or
+cancel the context passed to the stream method. Open a new stream to change
 selection. Reconnects reuse the copied selection and the existing signed transport.
 Options and gap types alias their tick equivalents; retries remain disabled by
 default, bounded when enabled, and preceded by visible gaps. Message/queue limits,
