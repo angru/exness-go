@@ -16,7 +16,7 @@ func checked(t *testing.T, source string) *types.Package {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := new(types.Config).Check(packagePath, fset, []*ast.File{file}, nil)
+	pkg, err := checkPackage(fset, []*ast.File{file}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,6 +29,8 @@ func TestComparison(t *testing.T) {
  type Opaque struct { Name string; private int }
  type Handler interface { Handle(string) error }
  type Client struct{}
+ type Page[T any] struct { Items []T }
+ func (p Page[T]) First() T { return p.Items[0] }
  func (Client) Fetch(Request) (string, error) { return "", nil }
  `
 	for _, tc := range []struct {
@@ -39,6 +41,9 @@ func TestComparison(t *testing.T) {
 		{"unkeyed addition", strings.Replace(baseline, "Count int", "Count int; Extra bool", 1), "Request: field count changed"},
 		{"field type", strings.Replace(baseline, "Count int", "Count string", 1), "Request: field Count changed"},
 		{"interface", strings.Replace(baseline, "Handle(string) error", "Handle(string) error; Reset()", 1), "Handler: underlying type changed"},
+		{"type parameter constraint", strings.Replace(baseline, "T any", "T comparable", 1), "Page: type parameter 1 constraint changed"},
+		{"type parameter count", strings.ReplaceAll(strings.Replace(baseline, "T any", "T, U any", 1), "Page[T]", "Page[T, U]"), "Page: type parameter count changed"},
+		{"type parameter rename", strings.NewReplacer("[T", "[U", "[]T", "[]U", ") T", ") U").Replace(baseline), ""},
 		{"receiver", strings.Replace(baseline, "(Client) Fetch", "(*Client) Fetch", 1), "Client.Fetch: removed"},
 		{"result", strings.Replace(baseline, "(string, error) { return", "(int, error) { return 0, nil }; func other() (string, error) { return", 1), "Fetch: signature changed"},
 	} {
