@@ -218,10 +218,12 @@ func TestPaginationStopsAfterBreak(t *testing.T) {
 				return response(200, `{"items":[],"has_more":false}`), nil
 			})
 
-			ctx := context.Background()
+			ctx := t.Context()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			query := HistoryQuery{From: &start}
 			rows := 0
 			if kind == "orders" {
-				for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{}) {
+				for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -229,7 +231,7 @@ func TestPaginationStopsAfterBreak(t *testing.T) {
 					break
 				}
 			} else {
-				for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{}) {
+				for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
 					if err != nil {
 						t.Fatal(err)
 					}
