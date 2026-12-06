@@ -243,6 +243,42 @@ func TestWriteFailuresAreSingleAttempt(t *testing.T) {
 	}
 }
 
+func TestClosePositionTransportErrorPath(t *testing.T) {
+	const volume = "0.01"
+	transportErr := errors.New("synthetic transport failure")
+	deletes := 0
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		switch r.Method {
+		case http.MethodGet:
+			return discoveryResponse(), nil
+		case http.MethodDelete:
+			deletes++
+			if got := r.URL.Query().Get("volume"); got != volume {
+				t.Errorf("DELETE volume = %q, want %q", got, volume)
+			}
+			return nil, transportErr
+		default:
+			t.Fatalf("unexpected request method %s", r.Method)
+			return nil, nil
+		}
+	})
+	amount := requestDecimal(t, volume)
+	_, err := c.ClosePosition(context.Background(), "789", ClosePositionRequest{Volume: &amount}, writeKey)
+	if deletes != 1 {
+		t.Errorf("DELETE count = %d, want 1", deletes)
+	}
+	if !errors.Is(err, transportErr) {
+		t.Errorf("ClosePosition error = %v, want wrapped transport error", err)
+	}
+	var unknown *UnknownOutcomeError
+	if !errors.As(err, &unknown) {
+		t.Fatalf("ClosePosition error = %v, want UnknownOutcomeError", err)
+	}
+	if unknown.Method != http.MethodDelete || unknown.Path != "/v1/trading/accounts/123456/positions/789" || unknown.IdempotencyKey != writeKey {
+		t.Fatalf("unexpected unknown outcome method, path, or idempotency key")
+	}
+}
+
 func TestOpenPositionAckResponseSizeLimit(t *testing.T) {
 	const limit = 16 << 20
 	const ackJSON = `{"status":"accepted","operation_id":"789"}`
