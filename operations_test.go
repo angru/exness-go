@@ -125,26 +125,29 @@ func TestWaitPendingThenTerminal(t *testing.T) {
 }
 
 func TestWaitPendingDeadline(t *testing.T) {
-	reads := 0
-	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "gateway.example" {
-			return discoveryResponse(), nil
+	synctest.Test(t, func(t *testing.T) {
+		pending := string(readFixture(t, "operation_pending"))
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			reads++
+			return response(200, pending), nil
+		})
+		ref := OperationReference{"789", "synthetic-operation-1"}
+		_, err := c.WaitOperation(context.Background(), ref, OperationWaitOptions{Timeout: 200 * time.Millisecond, PollInterval: time.Minute})
+		var timeout *OperationWaitTimeoutError
+		if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("wrong error: %v", err)
 		}
-		reads++
-		return response(200, string(readFixture(t, "operation_pending"))), nil
+		if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.Status != OperationPending || timeout.Attempts != 1 || reads != 1 {
+			t.Fatal("lost identity or polled again")
+		}
+		if strings.Contains(err.Error(), "synthetic") {
+			t.Fatal("identity leaked")
+		}
 	})
-	ref := OperationReference{"789", "synthetic-operation-1"}
-	_, err := c.WaitOperation(context.Background(), ref, OperationWaitOptions{Timeout: 200 * time.Millisecond, PollInterval: time.Minute})
-	var timeout *OperationWaitTimeoutError
-	if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("wrong error: %v", err)
-	}
-	if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.Status != OperationPending || timeout.Attempts != 1 || reads != 1 {
-		t.Fatal("lost identity or polled again")
-	}
-	if strings.Contains(err.Error(), "synthetic") {
-		t.Fatal("identity leaked")
-	}
 }
 
 func TestWaitCanceledBetweenPolls(t *testing.T) {
