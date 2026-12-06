@@ -200,6 +200,52 @@ func TestPaginationBothResources(t *testing.T) {
 	}
 }
 
+func TestPaginationStopsAfterBreak(t *testing.T) {
+	for _, kind := range []string{"orders", "deals"} {
+		t.Run(kind, func(t *testing.T) {
+			historyCalls := 0
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "gateway.example" {
+					return discoveryResponse(), nil
+				}
+				if r.URL.Path != "/v1/history/accounts/123456/"+kind {
+					t.Fatalf("unexpected request path: %s", r.URL.Path)
+				}
+				historyCalls++
+				if historyCalls == 1 {
+					return response(200, string(readFixture(t, kind))), nil
+				}
+				return response(200, `{"items":[],"has_more":false}`), nil
+			})
+
+			ctx := t.Context()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			query := HistoryQuery{From: &start}
+			rows := 0
+			if kind == "orders" {
+				for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					rows++
+					break
+				}
+			} else {
+				for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					rows++
+					break
+				}
+			}
+			if rows != 1 || historyCalls != 1 {
+				t.Fatalf("rows=%d history requests=%d, want one of each", rows, historyCalls)
+			}
+		})
+	}
+}
+
 func TestPaginationResumesFromCursor(t *testing.T) {
 	for _, tt := range []struct {
 		kind       string
