@@ -141,14 +141,17 @@ func TestTickStreamHandshakePartialDataAndEarlyBreak(t *testing.T) {
 func TestTickStreamReconnectBudgetAndGap(t *testing.T) {
 	var mu sync.Mutex
 	ids := make(map[string]bool)
+	connections := 0
 	c := tickTestClient(t, func(ctx context.Context, conn *websocket.Conn, id string) {
 		mu.Lock()
+		connections++
 		ids[id] = true
 		mu.Unlock()
 		_ = writeTick(ctx, conn)
 		_ = conn.CloseNow()
 	})
-	options := TickStreamOptions{MaxReconnects: 2, ReconnectDelay: time.Millisecond, MaxReconnectDelay: 2 * time.Millisecond}
+	options := TickStreamOptions{MaxReconnects: 4, ReconnectDelay: time.Millisecond, MaxReconnectDelay: 3 * time.Millisecond}
+	wantDelays := []time.Duration{time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond, 3 * time.Millisecond}
 	ticks, gaps, failures := 0, 0, 0
 	for event, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, options) {
 		if err != nil {
@@ -167,14 +170,17 @@ func TestTickStreamReconnectBudgetAndGap(t *testing.T) {
 		if event.Gap == nil || event.Gap.ReconnectAttempt != gaps || event.Gap.CloseCode == nil || *event.Gap.CloseCode != 1006 {
 			t.Fatal("wrong gap")
 		}
-		if event.Gap.Delay != time.Duration(gaps)*time.Millisecond {
-			t.Fatal("wrong backoff")
+		if gaps > len(wantDelays) {
+			t.Fatalf("unexpected gap for reconnect %d", gaps)
+		}
+		if want := wantDelays[gaps-1]; event.Gap.Delay != want {
+			t.Fatalf("reconnect %d delay = %s, want %s", gaps, event.Gap.Delay, want)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if ticks != 3 || gaps != 2 || failures != 1 || len(ids) != 3 {
-		t.Fatalf("ticks=%d gaps=%d errors=%d ids=%d", ticks, gaps, failures, len(ids))
+	if ticks != 5 || gaps != len(wantDelays) || failures != 1 || connections != 5 || len(ids) != 5 {
+		t.Fatalf("ticks=%d gaps=%d errors=%d connections=%d ids=%d", ticks, gaps, failures, connections, len(ids))
 	}
 }
 
