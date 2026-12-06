@@ -243,6 +243,55 @@ func TestWriteFailuresAreSingleAttempt(t *testing.T) {
 	}
 }
 
+func TestOpenPositionAckResponseSizeLimit(t *testing.T) {
+	const limit = 16 << 20
+	const ackJSON = `{"status":"accepted","operation_id":"789"}`
+	padded := ackJSON + strings.Repeat(" ", limit+1-len(ackJSON))
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"at_limit", limit},
+		{"one_byte_over", limit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts := 0
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				switch r.Method {
+				case http.MethodGet:
+					return discoveryResponse(), nil
+				case http.MethodPost:
+					posts++
+					return response(http.StatusAccepted, padded[:tc.size]), nil
+				default:
+					t.Fatalf("unexpected method %s", r.Method)
+					return nil, nil
+				}
+			})
+
+			ack, err := c.OpenPosition(context.Background(), openRequest(t), writeKey)
+			if posts != 1 {
+				t.Fatalf("POST count = %d, want 1", posts)
+			}
+			if tc.size > limit {
+				var unknown *UnknownOutcomeError
+				var protocolErr *ProtocolError
+				if ack != nil || !errors.As(err, &unknown) ||
+					!errors.As(unknown.Unwrap(), &protocolErr) || protocolErr.Message != "API response exceeds 16 MiB" {
+					t.Fatalf("OpenPosition returned (%v, %v), want no ACK and an UnknownOutcomeError wrapping the response size error", ack, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ack == nil || ack.Status != "accepted" || ack.OperationID == nil || *ack.OperationID != "789" {
+				t.Fatal("OpenPosition did not decode the expected ACK")
+			}
+		})
+	}
+}
+
 func TestWritePreflightDoesNotSubmit(t *testing.T) {
 	calls := 0
 	c := makeClient(t, func(r *http.Request) (*http.Response, error) { calls++; return nil, errors.New("discovery failed") })
