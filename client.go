@@ -2,6 +2,7 @@
 package exness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -154,8 +155,8 @@ func (c *Client) get(ctx context.Context, host, path string, query url.Values, r
 	if response.StatusCode != http.StatusOK {
 		return decodeAPIError(response, body)
 	}
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" || trimmed[0] != '{' {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return &ProtocolError{"Expected a JSON object response"}
 	}
 	if err := json.Unmarshal(body, result); err != nil {
