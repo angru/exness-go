@@ -124,6 +124,49 @@ func TestWaitPendingThenTerminal(t *testing.T) {
 	}
 }
 
+func TestWaitRateLimitedOnSecondPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retryAfter = "Wed, 01 Jan 2025 00:01:00 GMT"
+		pending := string(readFixture(t, "operation_pending"))
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/operations/789") {
+				t.Fatalf("unexpected status request: %s %s", r.Method, r.URL.Path)
+			}
+			reads++
+			switch reads {
+			case 1:
+				return response(http.StatusOK, pending), nil
+			case 2:
+				resp := response(http.StatusTooManyRequests, `{"code":4000}`)
+				resp.Header.Set("Retry-After", retryAfter)
+				return resp, nil
+			default:
+				t.Fatalf("unexpected status request %d", reads)
+				return nil, nil
+			}
+		})
+		ref := OperationReference{OperationID: "789", ClientRequestID: "synthetic-operation-1"}
+		result, err := c.WaitOperation(context.Background(), ref, OperationWaitOptions{
+			Timeout:      2 * time.Minute,
+			PollInterval: time.Second,
+		})
+		var api *APIError
+		if result != nil || !errors.As(err, &api) || api.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("unexpected wait outcome: result=%v err=%v", result, err)
+		}
+		if api.RetryAfter != retryAfter {
+			t.Errorf("RetryAfter = %q, want %q", api.RetryAfter, retryAfter)
+		}
+		if reads != 2 {
+			t.Errorf("status requests = %d, want 2", reads)
+		}
+	})
+}
+
 func TestWaitPendingDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pending := string(readFixture(t, "operation_pending"))
