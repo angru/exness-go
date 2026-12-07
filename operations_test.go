@@ -218,7 +218,9 @@ func TestWaitReadErrorsStop(t *testing.T) {
 				case "404":
 					return response(404, `{"code":4000}`), nil
 				case "429":
-					return response(429, `{"code":4000}`), nil
+					resp := response(429, `{"code":4000}`)
+					resp.Header.Set("Retry-After", "7")
+					return resp, nil
 				case "transport":
 					return nil, errors.New("synthetic transport")
 				}
@@ -230,19 +232,24 @@ func TestWaitReadErrorsStop(t *testing.T) {
 				}
 				return response(200, body), nil
 			})
-			_, err := c.WaitOperation(context.Background(), OperationReference{"789", "synthetic-operation-1"}, OperationWaitOptions{})
+			result, err := c.WaitOperation(context.Background(), OperationReference{"789", "synthetic-operation-1"}, OperationWaitOptions{})
 			var api *APIError
 			var transport *TransportError
 			var protocol *ProtocolError
 			valid := errors.As(err, &protocol)
-			if failure == "404" || failure == "429" {
-				valid = errors.As(err, &api)
-			}
-			if failure == "transport" {
+			switch failure {
+			case "404":
+				valid = errors.As(err, &api) && api.StatusCode == http.StatusNotFound
+			case "429":
+				valid = errors.As(err, &api) && api.StatusCode == http.StatusTooManyRequests
+				if valid && api.RetryAfter != "7" {
+					t.Errorf("RetryAfter = %q, want %q", api.RetryAfter, "7")
+				}
+			case "transport":
 				valid = errors.As(err, &transport)
 			}
-			if !valid || reads != 1 {
-				t.Fatalf("wrong error or retry: %v reads=%d", err, reads)
+			if !valid || result != nil || reads != 1 {
+				t.Fatalf("unexpected wait outcome: result=%v err=%v reads=%d", result, err, reads)
 			}
 		})
 	}
