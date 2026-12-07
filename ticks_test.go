@@ -184,6 +184,62 @@ func TestTickStreamReconnectBudgetAndGap(t *testing.T) {
 	}
 }
 
+func TestTickStreamReconnectCloseCodes(t *testing.T) {
+	for _, tt := range []struct {
+		code          websocket.StatusCode
+		subscriptions int32
+		events        []string
+	}{
+		{1001, 2, []string{"gap", "tick"}},
+		{1011, 2, []string{"gap", "tick"}},
+		{1012, 2, []string{"gap", "tick"}},
+		{1008, 1, []string{"closed"}},
+	} {
+		t.Run(tt.code.String(), func(t *testing.T) {
+			var subscriptions atomic.Int32
+			c := tickTestClient(t, func(ctx context.Context, conn *websocket.Conn, _ string) {
+				if subscriptions.Add(1) == 1 {
+					_ = conn.Close(tt.code, "")
+					return
+				}
+				if err := writeTick(ctx, conn); err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close(websocket.StatusNormalClosure, "")
+			})
+
+			var events []string
+			options := TickStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}
+			for event, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, options) {
+				switch {
+				case err != nil:
+					var closed *StreamClosed
+					if event.Gap != nil || event.Tick != nil || !errors.As(err, &closed) || closed.Code != int(tt.code) {
+						t.Fatalf("unexpected terminal event: %+v, error: %v", event, err)
+					}
+					events = append(events, "closed")
+				case event.Gap != nil:
+					if event.Tick != nil || event.Gap.CloseCode == nil || *event.Gap.CloseCode != int(tt.code) {
+						t.Fatalf("unexpected gap: %+v", event.Gap)
+					}
+					events = append(events, "gap")
+				case event.Tick != nil:
+					events = append(events, "tick")
+				default:
+					t.Fatal("empty stream event")
+				}
+			}
+			if !slices.Equal(events, tt.events) {
+				t.Errorf("events = %v, want %v", events, tt.events)
+			}
+			if got := subscriptions.Load(); got != tt.subscriptions {
+				t.Errorf("subscriptions = %d, want %d", got, tt.subscriptions)
+			}
+		})
+	}
+}
+
 func TestTickStreamClosePolicy(t *testing.T) {
 	for _, code := range []websocket.StatusCode{1000, 1008, 1009, 1013} {
 		t.Run(code.String(), func(t *testing.T) {
