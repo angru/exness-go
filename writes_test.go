@@ -529,6 +529,42 @@ func TestOpenPositionRejectsCrossOriginRedirect(t *testing.T) {
 	}
 }
 
+func TestOpenPositionRejectsSeeOtherRedirect(t *testing.T) {
+	const targetPath = "/redirect-target"
+	var posts, redirected atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == targetPath:
+			redirected.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/trading/access-point":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/trading/accounts/123456/positions":
+			posts.Add(1)
+			w.Header().Set("Location", targetPath)
+			w.WriteHeader(http.StatusSeeOther)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	c := tlsClient(t, server, 2*time.Second)
+
+	_, err := c.OpenPosition(context.Background(), openRequest(t), writeKey)
+	var unknown *UnknownOutcomeError
+	var api *APIError
+	if !errors.As(err, &unknown) || !errors.As(err, &api) || api.StatusCode != http.StatusSeeOther {
+		t.Errorf("expected unknown outcome from HTTP 303, got %v", err)
+	}
+	if got := posts.Load(); got != 1 {
+		t.Errorf("positions route received %d POSTs, want 1", got)
+	}
+	if got := redirected.Load(); got != 0 {
+		t.Errorf("redirect target received %d requests, want 0", got)
+	}
+}
+
 func TestPreCancelledWriteIsNotUnknown(t *testing.T) {
 	c := makeClient(t, func(r *http.Request) (*http.Response, error) { t.Fatal("cancelled request sent"); return nil, nil })
 	ctx, cancel := context.WithCancel(context.Background())
