@@ -124,6 +124,41 @@ func TestWaitPendingThenTerminal(t *testing.T) {
 	}
 }
 
+func TestWaitIdentifierConflictOnSecondPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ref := OperationReference{OperationID: "789", ClientRequestID: "synthetic-operation-1"}
+		pending := string(readFixture(t, "operation_pending"))
+		confirmed := strings.Replace(string(readFixture(t, "operation_confirmed")), ref.ClientRequestID, "different-key", 1)
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/operations/789") {
+				t.Fatalf("unexpected status request: %s %s", r.Method, r.URL.Path)
+			}
+			reads++
+			switch reads {
+			case 1:
+				return response(http.StatusOK, pending), nil
+			case 2:
+				return response(http.StatusOK, confirmed), nil
+			default:
+				t.Fatalf("unexpected status request %d", reads)
+				return nil, nil
+			}
+		})
+		result, err := c.WaitOperation(context.Background(), ref, OperationWaitOptions{})
+		var protocol *ProtocolError
+		if result != nil || !errors.As(err, &protocol) {
+			t.Fatalf("unexpected wait outcome: result=%v err=%v", result, err)
+		}
+		if reads != 2 {
+			t.Errorf("status requests = %d, want 2", reads)
+		}
+	})
+}
+
 func TestWaitRateLimitedOnSecondPoll(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const retryAfter = "Wed, 01 Jan 2025 00:01:00 GMT"
