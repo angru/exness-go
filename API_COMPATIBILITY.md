@@ -19,6 +19,9 @@ symbol-level diagnostics. It examines exported package declarations, constant
 values, named underlying types, interface definitions, exported struct fields
 (including tags and embedding), and both value and pointer method sets, including
 promoted methods. Parameters and results are compared without parameter names.
+For named types, the checker compares the number of type parameters and their
+constraints by position. It reports changes to the count or constraints and
+allows consistent renaming of type parameters.
 New declarations and methods are allowed. Adding a method to an existing interface
 is rejected because external implementations may no longer satisfy it.
 
@@ -33,8 +36,8 @@ type comparisons are deliberately conservative and can reject source-compatible
 changes; review diagnostics rather than silently accepting them.
 
 The comparison covers the root package selected by the current Go build context;
-it does not enumerate other platforms or build tags, cgo, future generic type
-parameter constraint changes, runtime semantics, wire behavior, reflection on
+it does not enumerate other platforms or build tags, cgo, runtime semantics,
+wire behavior, reflection on
 private fields, or dependency API changes. It is not a substitute for consumer,
 contract, behavior or live interoperability tests. Dependency export data must
 already be cached for offline operation. The regression script copies production
