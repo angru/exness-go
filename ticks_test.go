@@ -482,6 +482,35 @@ func TestTickMessageLimitAndSlowConsumer(t *testing.T) {
 			t.Fatalf("got %d ticks, %d errors, and %d connections; want one of each", ticks, failures, count)
 		}
 	})
+	t.Run("twice limit", func(t *testing.T) {
+		const limit = 1024
+		const tick = `{"instrument":"EURUSD","bid":1.2}`
+		message := tick + strings.Repeat(" ", 2*limit-len(tick))
+		var connections atomic.Int32
+		c := tickTestClient(t, func(ctx context.Context, conn *websocket.Conn, _ string) {
+			connections.Add(1)
+			if err := conn.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
+				t.Errorf("write %d-byte tick: %v", len(message), err)
+				return
+			}
+			<-conn.CloseRead(ctx).Done()
+		})
+		failures := 0
+		for event, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, TickStreamOptions{MaxMessageBytes: limit, MaxReconnects: 2}) {
+			if event.Tick != nil || event.Gap != nil {
+				t.Errorf("oversized message produced a tick or gap: %+v", event)
+			}
+			var closed *StreamClosed
+			if !errors.As(err, &closed) || closed.Code != 1009 {
+				t.Errorf("expected close code 1009, got %T: %v", err, err)
+				continue
+			}
+			failures++
+		}
+		if count := connections.Load(); failures != 1 || count != 1 {
+			t.Fatalf("got %d close errors and %d connections; want one of each", failures, count)
+		}
+	})
 	t.Run("slow", func(t *testing.T) {
 		sent := make(chan struct{})
 		c := tickTestClient(t, func(ctx context.Context, conn *websocket.Conn, _ string) {
