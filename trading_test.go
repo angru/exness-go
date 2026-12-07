@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,6 +105,68 @@ func TestTradingReconnectBoundary(t *testing.T) {
 				t.Fatal("reused subscription id")
 			}
 		})
+	}
+}
+
+func TestTradingReconnectAcceptsEmptySnapshot(t *testing.T) {
+	snapshot := readFixture(t, "trading_snapshot")
+	emptySnapshot := []byte(`{
+		"event_type": "trading_state_snapshot",
+		"payload": {
+			"account_state": {"balance": "100.00", "equity": "100.00", "used_margin": "0.00"},
+			"orders": [],
+			"positions": []
+		}
+	}`)
+	rejected := readFixture(t, "transaction_rejected")
+	var calls atomic.Int32
+	c := streamTestClient(t, "events", func(ctx context.Context, conn *websocket.Conn, _ string) {
+		if calls.Add(1) == 1 {
+			_ = conn.Write(ctx, websocket.MessageText, snapshot)
+			_ = conn.CloseNow()
+			return
+		}
+		_ = conn.Write(ctx, websocket.MessageText, emptySnapshot)
+		_ = conn.Write(ctx, websocket.MessageText, rejected)
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+
+	var got []string
+	for event, err := range c.StreamTrading(tickContext(t), TradingStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Gap == nil && event.Transaction == nil:
+			snapshot := event.Snapshot
+			switch {
+			case len(snapshot.Orders) > 0 && len(snapshot.Positions) > 0:
+				got = append(got, "populated snapshot")
+			case len(snapshot.Orders) == 0 && len(snapshot.Positions) == 0:
+				if snapshot.AccountState.Balance.String() != "100.00" {
+					t.Fatal("wrong account balance in replacement snapshot")
+				}
+				got = append(got, "empty snapshot")
+			default:
+				t.Fatal("expected both trading lists to be populated or both to be empty")
+			}
+		case event.Gap != nil && event.Snapshot == nil && event.Transaction == nil:
+			got = append(got, "gap")
+		case event.Transaction != nil && event.Snapshot == nil && event.Gap == nil:
+			if event.Transaction.Status == nil || *event.Transaction.Status != "rejected" {
+				t.Fatal("expected a rejected transaction")
+			}
+			got = append(got, "transaction")
+		default:
+			t.Fatal("expected exactly one trading event variant")
+		}
+	}
+	want := []string{"populated snapshot", "gap", "empty snapshot", "transaction"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if count := calls.Load(); count != 2 {
+		t.Errorf("connections = %d, want 2", count)
 	}
 }
 
