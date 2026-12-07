@@ -231,6 +231,44 @@ func TestWaitDeadlineDuringSecondPoll(t *testing.T) {
 	})
 }
 
+func TestWaitHTTPTimeoutPrecedesWaitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reads := 0
+		c, err := NewClient(Config{
+			Credentials:  testCredentials(t),
+			AccountID:    "123456",
+			DiscoveryURL: "https://gateway.example",
+			Timeout:      time.Second,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "gateway.example" {
+					return discoveryResponse(), nil
+				}
+				if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/operations/789") {
+					t.Fatalf("unexpected status request: %s %s", r.Method, r.URL.Path)
+				}
+				reads++
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+
+		ref := OperationReference{OperationID: "789"}
+		_, err = c.WaitOperation(context.Background(), ref, OperationWaitOptions{Timeout: time.Minute})
+		var transport *TransportError
+		var timeout *OperationWaitTimeoutError
+		if !errors.As(err, &transport) || !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) {
+			t.Fatalf("expected transport deadline error, got %T: %v", err, err)
+		}
+		if reads != 1 {
+			t.Errorf("status requests = %d, want 1", reads)
+		}
+	})
+}
+
 func TestWaitCanceledBetweenPolls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
