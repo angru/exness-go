@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -175,6 +176,51 @@ func TestHMRReconnectRequiresSnapshot(t *testing.T) {
 	}
 	if snapshots != 1 || gaps != 1 || failures != 1 || calls.Load() != 2 {
 		t.Fatal("snapshot gate not reset")
+	}
+}
+
+func TestHMRReconnectAcceptsEmptySnapshot(t *testing.T) {
+	snapshot := readFixture(t, "hmr_snapshot")
+	emptySnapshot := readFixture(t, "hmr_empty_snapshot")
+	update := readFixture(t, "hmr_update")
+	var calls atomic.Int32
+	c := subscriptionTestClient(t, "events", "hmr", []string{"EURUSD"}, func(ctx context.Context, conn *websocket.Conn, _ string) {
+		if calls.Add(1) == 1 {
+			_ = conn.Write(ctx, websocket.MessageText, snapshot)
+			_ = conn.CloseNow()
+			return
+		}
+		_ = conn.Write(ctx, websocket.MessageText, emptySnapshot)
+		_ = conn.Write(ctx, websocket.MessageText, update)
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+
+	var got []string
+	for event, err := range c.StreamHMR(tickContext(t), []string{"EURUSD"}, ServerStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Gap == nil && event.Update == nil:
+			if len(event.Snapshot.Periods) == 0 {
+				got = append(got, "empty snapshot")
+			} else {
+				got = append(got, "snapshot")
+			}
+		case event.Gap != nil && event.Snapshot == nil && event.Update == nil:
+			got = append(got, "gap")
+		case event.Update != nil && event.Snapshot == nil && event.Gap == nil:
+			got = append(got, "update")
+		default:
+			t.Fatal("expected exactly one HMR event variant")
+		}
+	}
+	want := []string{"snapshot", "gap", "empty snapshot", "update"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if count := calls.Load(); count != 2 {
+		t.Errorf("subscriptions = %d, want 2", count)
 	}
 }
 
