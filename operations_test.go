@@ -150,6 +150,44 @@ func TestWaitPendingDeadline(t *testing.T) {
 	})
 }
 
+func TestWaitDeadlineDuringSecondPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pending := string(readFixture(t, "operation_pending"))
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			reads++
+			switch reads {
+			case 1:
+				return response(http.StatusOK, pending), nil
+			case 2:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				t.Fatalf("unexpected status request %d", reads)
+				return nil, nil
+			}
+		})
+		ref := OperationReference{OperationID: "789", ClientRequestID: "synthetic-operation-1"}
+		_, err := c.WaitOperation(context.Background(), ref, OperationWaitOptions{
+			Timeout:      2 * time.Second,
+			PollInterval: time.Second,
+		})
+		var timeout *OperationWaitTimeoutError
+		if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("wrong error: %v", err)
+		}
+		if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.OperationID != "789" || timeout.LastStatus.Status != OperationPending {
+			t.Fatal("timeout lost the original reference or pending status")
+		}
+		if timeout.Attempts != 2 || reads != 2 {
+			t.Fatalf("attempts = %d, status requests = %d, want 2 each", timeout.Attempts, reads)
+		}
+	})
+}
+
 func TestWaitCanceledBetweenPolls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
