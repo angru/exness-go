@@ -95,6 +95,80 @@ func TestTLSCancellationAndDeadline(t *testing.T) {
 	}
 }
 
+func TestTLSHistoryCancellationOnSecondPage(t *testing.T) {
+	for _, tt := range []struct {
+		kind   string
+		cursor string
+	}{
+		{"orders", "opaque+/= &%?Ж"},
+		{"deals", "next-page"},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			firstPage := readFixture(t, tt.kind)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var historyCalls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/trading/access-point":
+					_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host, "account_id": "123456"})
+				case "/v1/history/accounts/123456/" + tt.kind:
+					switch historyCalls.Add(1) {
+					case 1:
+						_, _ = w.Write(firstPage)
+					case 2:
+						if got := r.URL.Query().Get("cursor"); got != tt.cursor {
+							t.Errorf("second page cursor = %q, want %q", got, tt.cursor)
+						}
+						close(entered)
+						select {
+						case <-r.Context().Done():
+						case <-release:
+						}
+					default:
+						t.Error("unexpected extra history request")
+						http.NotFound(w, r)
+					}
+				default:
+					t.Errorf("unexpected request path: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			defer close(release)
+
+			c := tlsClient(t, server, 5*time.Second)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			query := HistoryQuery{From: &start}
+			done := make(chan struct{})
+			var yields []error
+			go func() {
+				defer close(done)
+				if tt.kind == "orders" {
+					for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
+						yields = append(yields, err)
+					}
+				} else {
+					for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
+						yields = append(yields, err)
+					}
+				}
+			}()
+
+			awaitSignal(t, entered)
+			cancel()
+			awaitSignal(t, done)
+			if len(yields) != 2 || yields[0] != nil || !errors.Is(yields[1], context.Canceled) {
+				t.Fatalf("iterator yields = %v, want one row followed by context cancellation", yields)
+			}
+			if calls := historyCalls.Load(); calls != 2 {
+				t.Fatalf("history requests = %d, want 2", calls)
+			}
+		})
+	}
+}
+
 func TestTLSQueuedDiscoveryCanCancelAndClose(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(entered); <-release }))
