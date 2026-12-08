@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -621,6 +622,71 @@ func TestConcurrentDiscoveryIsCached(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("discovery called %d times", calls.Load())
 	}
+}
+
+func TestQueuedDiscoveryRecoversAfterFirstFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const wantHost = "https://account.example"
+		firstFailure := errors.New("synthetic transport failure")
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+		c := makeClient(t, func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+				return nil, firstFailure
+			}
+			return discoveryResponse(), nil
+		})
+
+		ctx := context.Background()
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := c.Discover(ctx, false)
+			firstDone <- err
+		}()
+		<-firstEntered
+
+		type result struct {
+			host string
+			err  error
+		}
+		secondDone := make(chan result, 1)
+		go func() {
+			host, err := c.Discover(ctx, false)
+			secondDone <- result{host: host, err: err}
+		}()
+		synctest.Wait()
+		select {
+		case <-secondDone:
+			t.Error("second discovery completed while the first request was blocked")
+		default:
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("HTTP requests while the first request was blocked = %d, want 1", got)
+		}
+		close(releaseFirst)
+		if t.Failed() {
+			return
+		}
+
+		if err := <-firstDone; !errors.Is(err, firstFailure) {
+			t.Errorf("first discovery error = %v, want %v", err, firstFailure)
+		}
+		if got := <-secondDone; got.err != nil || got.host != wantHost {
+			t.Errorf("second discovery = (%q, %v), want (%q, nil)", got.host, got.err, wantHost)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("HTTP requests after second discovery = %d, want 2", got)
+		}
+		if host, err := c.Discover(ctx, false); err != nil || host != wantHost {
+			t.Errorf("third discovery = (%q, %v), want (%q, nil)", host, err, wantHost)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("total HTTP requests = %d, want 2", got)
+		}
+	})
 }
 
 func TestBaseURLPort(t *testing.T) {
