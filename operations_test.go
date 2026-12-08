@@ -337,6 +337,57 @@ func TestWaitCanceledBetweenPolls(t *testing.T) {
 	})
 }
 
+func TestWaitCanceledDuringSecondPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pending := string(readFixture(t, "operation_pending"))
+		secondPoll := make(chan struct{})
+		reads := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "gateway.example" {
+				return discoveryResponse(), nil
+			}
+			reads++
+			switch reads {
+			case 1:
+				return response(http.StatusOK, pending), nil
+			case 2:
+				close(secondPoll)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				return nil, errors.New("unexpected additional status request")
+			}
+		})
+
+		type waitResult struct {
+			status *OperationStatus
+			err    error
+		}
+		ref := OperationReference{OperationID: "789", ClientRequestID: "synthetic-operation-1"}
+		done := make(chan waitResult, 1)
+		go func() {
+			status, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: time.Minute, PollInterval: time.Second})
+			done <- waitResult{status, err}
+		}()
+		select {
+		case <-secondPoll:
+			cancel()
+		case result := <-done:
+			t.Fatalf("wait returned before the second poll: %v", result.err)
+		}
+		result := <-done
+		var transport *TransportError
+		if result.status != nil || !errors.As(result.err, &transport) || !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("expected nil status and transport cancellation, got status %v, error %v", result.status, result.err)
+		}
+		if reads != 2 {
+			t.Errorf("status requests = %d, want 2", reads)
+		}
+	})
+}
+
 func TestWaitCallerAndInternalDeadlines(t *testing.T) {
 	reads := 0
 	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
