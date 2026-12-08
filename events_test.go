@@ -270,6 +270,134 @@ func TestHMRReconnectAcceptsEmptySnapshot(t *testing.T) {
 	}
 }
 
+func TestHMRReconnectUsesRefreshedDiscoveryHost(t *testing.T) {
+	ctx, cancel := context.WithCancel(tickContext(t))
+	defer cancel()
+	names := []string{"EURUSD"}
+	snapshot := readFixture(t, "hmr_snapshot")
+	emptySnapshot := readFixture(t, "hmr_empty_snapshot")
+	update := readFixture(t, "hmr_update")
+	refreshedDiscovery := make(chan struct{})
+	closed := make(chan error, 1)
+	var discoveryCalls, initialConnections, refreshedConnections atomic.Int32
+	initialIDs, refreshedIDs := make(chan string, 1), make(chan string, 1)
+
+	serveHMR := func(connections *atomic.Int32, ids chan<- string, frames ...[]byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/server-events/accounts/123456/ws/events" {
+				t.Errorf("unexpected stream path: %q", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			if connections.Add(1) != 1 {
+				http.Error(w, "unexpected repeat connection", http.StatusBadRequest)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.CloseNow()
+			messageType, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var payload struct {
+				ID        string `json:"id"`
+				Subscribe struct {
+					Event       string   `json:"event"`
+					Instruments []string `json:"instruments"`
+				} `json:"subscribe"`
+			}
+			if messageType != websocket.MessageText || json.Unmarshal(data, &payload) != nil ||
+				payload.ID == "" || payload.Subscribe.Event != "hmr" || !slices.Equal(payload.Subscribe.Instruments, names) {
+				t.Error("invalid HMR subscription")
+				return
+			}
+			ids <- payload.ID
+			for _, frame := range frames {
+				if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+			if connections == &initialConnections {
+				select {
+				case <-refreshedDiscovery:
+				case <-ctx.Done():
+				}
+				return
+			}
+			closed <- conn.Close(websocket.StatusNormalClosure, "")
+		}
+	}
+
+	refreshed := httptest.NewTLSServer(serveHMR(&refreshedConnections, refreshedIDs, emptySnapshot, update))
+	t.Cleanup(refreshed.Close)
+	serveInitial := serveHMR(&initialConnections, initialIDs, snapshot)
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/trading/access-point" {
+			serveInitial(w, r)
+			return
+		}
+		host := refreshed.URL
+		if discoveryCalls.Add(1) == 1 {
+			host = "https://" + r.Host
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	t.Cleanup(initial.Close)
+	c := tlsClient(t, initial, time.Second)
+
+	var got []string
+	for event, err := range c.StreamHMR(ctx, names, ServerStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Gap == nil && event.Update == nil:
+			if len(event.Snapshot.Periods) == 0 {
+				got = append(got, "empty snapshot")
+			} else {
+				got = append(got, "snapshot")
+			}
+		case event.Gap != nil && event.Snapshot == nil && event.Update == nil:
+			got = append(got, "gap")
+		case event.Update != nil && event.Snapshot == nil && event.Gap == nil:
+			got = append(got, "update")
+		default:
+			t.Fatal("expected exactly one HMR event variant")
+		}
+		if len(got) == 1 {
+			if got[0] != "snapshot" {
+				t.Fatalf("first event = %q, want snapshot", got[0])
+			}
+			if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+				t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+			}
+			close(refreshedDiscovery)
+		}
+	}
+	want := []string{"snapshot", "gap", "empty snapshot", "update"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+	if err := awaitError(t, closed); err != nil {
+		t.Errorf("normal WebSocket close: %v", err)
+	}
+	if <-initialIDs == <-refreshedIDs {
+		t.Error("expected a fresh HMR subscription ID on the refreshed host")
+	}
+	if first, second := initialConnections.Load(), refreshedConnections.Load(); first != 1 || second != 1 {
+		t.Errorf("connections = (%d, %d), want (1, 1)", first, second)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery requests = %d, want 2", calls)
+	}
+}
+
 func TestServerStreamCleanup(t *testing.T) {
 	for _, kind := range []string{"account_state", "instruments", "hmr"} {
 		for _, mode := range []string{"cancel", "close-paused", "break"} {
