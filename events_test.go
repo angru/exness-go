@@ -861,3 +861,103 @@ func TestInstrumentReconnectUsesRefreshedDiscoveryHost(t *testing.T) {
 		t.Errorf("normal WebSocket close: %v", err)
 	}
 }
+
+func TestAccountStateReconnectUsesRefreshedDiscoveryHost(t *testing.T) {
+	ctx := tickContext(t)
+	initialFrame := readFixture(t, "account_state_event")
+	refreshedFrame := []byte(strings.Replace(string(initialFrame), `"equity": "100.00"`, `"equity": "101.00"`, 1))
+	var discoveryCalls, initialRequests, refreshedRequests atomic.Int32
+	initialIDs, refreshedIDs := make(chan string, 1), make(chan string, 1)
+
+	serveAccountState := func(requests *atomic.Int32, ids chan<- string, frame []byte, code websocket.StatusCode) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) != 1 || r.URL.Path != "/v1/server-events/accounts/123456/ws/events" {
+				t.Errorf("unexpected stream request: %q", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.CloseNow()
+			messageType, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var payload struct {
+				ID        string `json:"id"`
+				Subscribe struct {
+					Event string `json:"event"`
+				} `json:"subscribe"`
+			}
+			if messageType != websocket.MessageText || json.Unmarshal(data, &payload) != nil ||
+				payload.ID == "" || payload.Subscribe.Event != "account_state" {
+				t.Error("invalid account state subscription")
+				return
+			}
+			ids <- payload.ID
+			if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+				t.Errorf("write account state event: %v", err)
+				return
+			}
+			_ = conn.Close(code, "")
+		}
+	}
+
+	refreshed := httptest.NewTLSServer(serveAccountState(&refreshedRequests, refreshedIDs, refreshedFrame, websocket.StatusNormalClosure))
+	t.Cleanup(refreshed.Close)
+	serveInitial := serveAccountState(&initialRequests, initialIDs, initialFrame, websocket.StatusServiceRestart)
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/trading/access-point" {
+			serveInitial(w, r)
+			return
+		}
+		host := refreshed.URL
+		if discoveryCalls.Add(1) == 1 {
+			host = "https://" + r.Host
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	t.Cleanup(initial.Close)
+	c := tlsClient(t, initial, time.Second)
+
+	var got []string
+	for event, err := range c.StreamAccountState(ctx, ServerStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.AccountState != nil && event.Gap == nil:
+			got = append(got, event.AccountState.Payload.AccountState.Equity.String())
+		case event.Gap != nil && event.AccountState == nil:
+			if event.Gap.ReconnectAttempt != 1 || event.Gap.CloseCode == nil ||
+				*event.Gap.CloseCode != int(websocket.StatusServiceRestart) {
+				t.Fatalf("unexpected gap: %+v", event.Gap)
+			}
+			got = append(got, "gap")
+			if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+				t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+			}
+		default:
+			t.Fatal("expected exactly one account state event variant")
+		}
+	}
+	if want := []string{"100.00", "gap", "101.00"}; !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if first, second := initialRequests.Load(), refreshedRequests.Load(); first != 1 || second != 1 {
+		t.Errorf("stream requests = (%d, %d), want (1, 1)", first, second)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery requests = %d, want 2", calls)
+	}
+	if len(initialIDs) != 1 || len(refreshedIDs) != 1 {
+		t.Fatal("expected an account state subscription on each server")
+	}
+	if <-initialIDs == <-refreshedIDs {
+		t.Error("expected a fresh account state subscription ID on the refreshed host")
+	}
+}
