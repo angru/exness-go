@@ -213,6 +213,102 @@ func TestTickStreamUsesRefreshedDiscoveryHost(t *testing.T) {
 	}
 }
 
+func TestTickReconnectUsesRefreshedDiscoveryHost(t *testing.T) {
+	ctx := tickContext(t)
+	var discoveryCalls, initialSubscriptions, refreshedSubscriptions atomic.Int32
+	serveTicks := func(w http.ResponseWriter, r *http.Request, subscriptions *atomic.Int32, tick string, code websocket.StatusCode) {
+		if r.URL.Path != "/v1/server-events/accounts/123456/ws/ticks" {
+			t.Errorf("unexpected stream request path: %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		var payload struct {
+			Subscribe struct {
+				Event       string   `json:"event"`
+				Instruments []string `json:"instruments"`
+			} `json:"subscribe"`
+		}
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Errorf("read subscription: %v", err)
+			return
+		}
+		if json.Unmarshal(data, &payload) != nil || payload.Subscribe.Event != "ticks" ||
+			!slices.Equal(payload.Subscribe.Instruments, []string{"EURUSD"}) {
+			t.Error("invalid tick subscription")
+			return
+		}
+		subscriptions.Add(1)
+		if err := conn.Write(ctx, websocket.MessageText, []byte(tick)); err != nil {
+			t.Errorf("write tick: %v", err)
+			return
+		}
+		_ = conn.Close(code, "")
+	}
+
+	refreshed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveTicks(w, r, &refreshedSubscriptions, `{"instrument":"EURUSD","bid":1.2}`, websocket.StatusNormalClosure)
+	}))
+	defer refreshed.Close()
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/trading/access-point" {
+			host := refreshed.URL
+			if discoveryCalls.Add(1) == 1 {
+				host = "https://" + r.Host
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+			return
+		}
+		serveTicks(w, r, &initialSubscriptions, `{"instrument":"EURUSD","bid":1.1}`, websocket.StatusServiceRestart)
+	}))
+	defer initial.Close()
+	c := tlsClient(t, initial, time.Second)
+
+	var events []string
+	options := TickStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}
+	for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, options) {
+		switch {
+		case err != nil:
+			t.Fatal(err)
+		case event.Gap != nil:
+			if event.Tick != nil || event.Gap.ReconnectAttempt != 1 || event.Gap.CloseCode == nil ||
+				*event.Gap.CloseCode != int(websocket.StatusServiceRestart) {
+				t.Fatalf("unexpected gap: %+v", event.Gap)
+			}
+			events = append(events, "gap")
+			if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+				t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+			}
+		case event.Tick != nil && event.Tick.Bid != nil:
+			switch *event.Tick.Bid {
+			case 1.1:
+				events = append(events, "initial tick")
+			case 1.2:
+				events = append(events, "refreshed tick")
+			default:
+				t.Fatalf("unexpected tick bid: %v", *event.Tick.Bid)
+			}
+		default:
+			t.Fatal("expected a tick with a bid or a gap")
+		}
+	}
+	if want := []string{"initial tick", "gap", "refreshed tick"}; !slices.Equal(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+	if first, second := initialSubscriptions.Load(), refreshedSubscriptions.Load(); first != 1 || second != 1 {
+		t.Errorf("subscriptions = %d on initial host and %d on refreshed host, want 1 each", first, second)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery made %d HTTP requests, want 2", calls)
+	}
+}
+
 func TestTickStreamReconnectBudgetAndGap(t *testing.T) {
 	var mu sync.Mutex
 	ids := make(map[string]bool)
