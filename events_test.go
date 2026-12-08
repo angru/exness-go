@@ -150,6 +150,56 @@ func TestServerSubscriptionsRecoveryAndFixtures(t *testing.T) {
 	}
 }
 
+func TestHMRSubscriptionSizeBoundary(t *testing.T) {
+	instruments := []string{"EURUSD", "XAUUSD"}
+	subscription, err := eventSubscription("hmr", instruments)(strings.Repeat("0", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryErr := errors.New("discovery transport failure")
+	for _, tt := range []struct {
+		name      string
+		limit     int64
+		wantCalls int
+	}{
+		{"one byte below size", int64(len(subscription) - 1), 0},
+		{"exact size", int64(len(subscription)), 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			client := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/trading/access-point" {
+					t.Errorf("unexpected transport request: %s %s", r.Method, r.URL.Path)
+				}
+				return nil, discoveryErr
+			})
+
+			errorsSeen := 0
+			for event, err := range client.StreamHMR(t.Context(), instruments, ServerStreamOptions{
+				MaxMessageBytes: tt.limit,
+				MaxReconnects:   1,
+			}) {
+				if event != (HmrStreamEvent{}) || err == nil {
+					t.Fatalf("expected only an error, got event %+v, error %v", event, err)
+				}
+				errorsSeen++
+				if tt.wantCalls == 0 {
+					if err.Error() != "subscription exceeds MaxMessageBytes" {
+						t.Errorf("unexpected size error: %v", err)
+					}
+				} else if !errors.Is(err, discoveryErr) {
+					t.Errorf("expected discovery transport error, got %v", err)
+				}
+			}
+			if errorsSeen != 1 || calls != tt.wantCalls {
+				t.Errorf("got %d errors and %d transport calls, want 1 error and %d transport calls", errorsSeen, calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
 func TestHMRAcceptsSecondSnapshotOnSameConnection(t *testing.T) {
 	frames := [][]byte{
 		readFixture(t, "hmr_snapshot"),
