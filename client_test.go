@@ -484,43 +484,51 @@ func TestPaginationResumesFromCursor(t *testing.T) {
 		{"orders", "opaque+/= &%?Ж"},
 		{"deals", "next-page"},
 	} {
-		for _, repeated := range []bool{true, false} {
-			name := "new"
-			cursor := "saved-page"
-			wantCalls, wantRows, wantErrors := 2, 1, 0
-			if repeated {
-				name = "repeated"
-				cursor = tt.nextCursor
-				wantCalls, wantRows, wantErrors = 1, 0, 1
-			}
-			t.Run(tt.kind+"/"+name, func(t *testing.T) {
+		for _, scenario := range []struct {
+			name, cursor, nextCursor        string
+			wantCalls, wantRows, wantErrors int
+		}{
+			{"new", "saved-page", tt.nextCursor, 2, 1, 0},
+			{"repeated", tt.nextCursor, tt.nextCursor, 1, 0, 1},
+			{"cycle", "saved+/= &%?Я", "next+/= &%?Ж", 2, 1, 1},
+		} {
+			t.Run(tt.kind+"/"+scenario.name, func(t *testing.T) {
+				page := string(readFixture(t, tt.kind))
+				fixtureCursor := `"` + tt.nextCursor + `"`
+				cursor := scenario.cursor
 				calls := 0
 				c := makeClient(t, func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "gateway.example" {
 						return discoveryResponse(), nil
 					}
 					calls++
-					if calls > wantCalls {
+					if calls > scenario.wantCalls {
 						t.Fatal("unexpected history request")
 					}
 					wantCursor := cursor
 					if calls == 2 {
-						wantCursor = tt.nextCursor
+						wantCursor = scenario.nextCursor
 					}
 					params := r.URL.Query()
 					if params.Get("cursor") != wantCursor || params.Get("limit") != "20" || len(params) != 2 {
 						t.Fatalf("unexpected history query: %v", params)
 					}
 					if calls == 1 {
-						return response(200, string(readFixture(t, tt.kind))), nil
+						return response(200, strings.Replace(page, fixtureCursor, `"`+scenario.nextCursor+`"`, 1)), nil
+					}
+					if scenario.name == "cycle" {
+						return response(200, strings.Replace(page, fixtureCursor, `"`+cursor+`"`, 1)), nil
 					}
 					return response(200, `{"items":[],"has_more":false}`), nil
 				})
 				ctx := context.Background()
 				query := HistoryQuery{Cursor: &cursor, Limit: 20}
 				rows, failures := 0, 0
-				record := func(err error) {
+				record := func(eventTime time.Time, err error) {
 					if err == nil {
+						if calls != 1 || failures != 0 {
+							t.Fatal("expected rows only from the first page before any error")
+						}
 						rows++
 						return
 					}
@@ -528,19 +536,25 @@ func TestPaginationResumesFromCursor(t *testing.T) {
 					if !errors.As(err, &protocol) {
 						t.Fatalf("expected protocol error, got %v", err)
 					}
+					if !eventTime.IsZero() {
+						t.Fatal("unexpected history row alongside protocol error")
+					}
+					if calls != scenario.wantCalls || rows != scenario.wantRows {
+						t.Fatalf("protocol error after %d requests and %d rows", calls, rows)
+					}
 					failures++
 				}
 				if tt.kind == "orders" {
-					for _, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
-						record(err)
+					for item, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
+						record(item.EventTime, err)
 					}
 				} else {
-					for _, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
-						record(err)
+					for item, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
+						record(item.EventTime, err)
 					}
 				}
-				if calls != wantCalls || rows != wantRows || failures != wantErrors {
-					t.Fatalf("calls=%d rows=%d errors=%d, want %d/%d/%d", calls, rows, failures, wantCalls, wantRows, wantErrors)
+				if calls != scenario.wantCalls || rows != scenario.wantRows || failures != scenario.wantErrors {
+					t.Fatalf("calls=%d rows=%d errors=%d, want %d/%d/%d", calls, rows, failures, scenario.wantCalls, scenario.wantRows, scenario.wantErrors)
 				}
 			})
 		}
