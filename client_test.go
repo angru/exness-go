@@ -709,6 +709,50 @@ func testDiscoveryCacheSurvivesFailedRefresh(t *testing.T, refreshBody string) {
 	}
 }
 
+func TestDiscoveryCacheSurvivesRateLimitedRefresh(t *testing.T) {
+	const originalHost = "account.example"
+	const retryAfter = "60"
+	discoveryCalls := 0
+	var accountHost string
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gateway.example" {
+			discoveryCalls++
+			if discoveryCalls == 1 {
+				return discoveryResponse(), nil
+			}
+			rsp := response(http.StatusTooManyRequests, `{}`)
+			rsp.Header.Set("Retry-After", retryAfter)
+			return rsp, nil
+		}
+		accountHost = r.URL.Host
+		return response(http.StatusOK, string(readFixture(t, "account"))), nil
+	})
+
+	ctx := t.Context()
+	if host, err := c.Discover(ctx, false); err != nil || host != "https://"+originalHost {
+		t.Fatalf("initial Discover = %q, %v; want https://%s and no error", host, err, originalHost)
+	}
+
+	_, err := c.Discover(ctx, true)
+	var api *APIError
+	if !errors.As(err, &api) {
+		t.Fatalf("Discover refresh error = %v, want APIError", err)
+	}
+	if api.StatusCode != http.StatusTooManyRequests || api.RetryAfter != retryAfter {
+		t.Fatalf("Discover refresh status = %d, Retry-After = %q; want 429 and %q", api.StatusCode, api.RetryAfter, retryAfter)
+	}
+
+	if _, err := c.GetAccount(ctx); err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if accountHost != originalHost {
+		t.Errorf("account request host = %q, want %q", accountHost, originalHost)
+	}
+	if discoveryCalls != 2 {
+		t.Errorf("discovery made %d HTTP requests, want 2", discoveryCalls)
+	}
+}
+
 func TestConcurrentDiscoveryIsCached(t *testing.T) {
 	var calls atomic.Int32
 	c := makeClient(t, func(r *http.Request) (*http.Response, error) { calls.Add(1); return discoveryResponse(), nil })
