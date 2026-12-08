@@ -110,6 +110,60 @@ func TestTradingReconnectBoundary(t *testing.T) {
 	}
 }
 
+func TestTradingSnapshotMessageLimit(t *testing.T) {
+	const limit = 1024
+	snapshot := string(readFixture(t, "trading_snapshot"))
+	for _, tc := range []struct {
+		name  string
+		extra int
+	}{
+		{name: "at-limit"},
+		{name: "one-byte-over", extra: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := []byte(snapshot + strings.Repeat(" ", limit+tc.extra-len(snapshot)))
+			var connections atomic.Int32
+			c := streamTestClient(t, "events", func(ctx context.Context, conn *websocket.Conn, _ string) {
+				connections.Add(1)
+				if err := conn.Write(ctx, websocket.MessageText, message); err != nil {
+					t.Errorf("write %d-byte snapshot: %v", len(message), err)
+					return
+				}
+				if tc.extra == 0 {
+					_ = conn.Close(websocket.StatusNormalClosure, "")
+				} else {
+					<-conn.CloseRead(ctx).Done()
+				}
+			})
+			options := TradingStreamOptions{
+				MaxMessageBytes: limit,
+				MaxReconnects:   2,
+				ReconnectDelay:  time.Millisecond,
+			}
+			yields := 0
+			for event, err := range c.StreamTrading(tickContext(t), options) {
+				yields++
+				if event.Gap != nil || event.Transaction != nil {
+					t.Fatalf("unexpected stream event: %+v", event)
+				}
+				if tc.extra == 0 {
+					if err != nil || event.Snapshot == nil {
+						t.Fatalf("expected snapshot at size limit, got %+v, %v", event, err)
+					}
+				} else {
+					var closed *StreamClosed
+					if event.Snapshot != nil || !errors.As(err, &closed) || closed.Code != int(websocket.StatusMessageTooBig) {
+						t.Fatalf("expected only close code 1009, got %+v, %v", event, err)
+					}
+				}
+			}
+			if count := connections.Load(); yields != 1 || count != 1 {
+				t.Fatalf("got %d stream results and %d connections; want one of each", yields, count)
+			}
+		})
+	}
+}
+
 const emptyTradingSnapshot = `{
 		"event_type": "trading_state_snapshot",
 		"payload": {
