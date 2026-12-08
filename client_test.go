@@ -381,6 +381,46 @@ func TestCancellationRefreshAndClose(t *testing.T) {
 	}
 }
 
+func TestGetAccountUsesRefreshedDiscoveryHost(t *testing.T) {
+	const refreshedHost = "account-refreshed.example"
+	discoveryCalls := 0
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gateway.example" {
+			discoveryCalls++
+			if discoveryCalls == 1 {
+				return discoveryResponse(), nil
+			}
+			return response(http.StatusOK, `{"access_point":"https://`+refreshedHost+`","account_id":"123456"}`), nil
+		}
+		if r.URL.Scheme != "https" || r.URL.Host != refreshedHost {
+			t.Errorf("account request origin = %s://%s, want https://%s", r.URL.Scheme, r.URL.Host, refreshedHost)
+		}
+		if r.URL.Path != "/v1/configuration/accounts/123456/account" {
+			t.Errorf("unexpected account request path: %q", r.URL.Path)
+		}
+		return response(http.StatusOK, string(readFixture(t, "account"))), nil
+	})
+
+	ctx := t.Context()
+	if host, err := c.Discover(ctx, false); err != nil || host != "https://account.example" {
+		t.Fatalf("initial Discover = %q, %v; want https://account.example and no error", host, err)
+	}
+	if host, err := c.Discover(ctx, true); err != nil || host != "https://"+refreshedHost {
+		t.Fatalf("refreshed Discover = %q, %v; want https://%s and no error", host, err, refreshedHost)
+	}
+
+	account, err := c.GetAccount(ctx)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if account == nil || account.AccountID != "123456" || account.AccountName == nil || *account.AccountName != "Synthetic account" {
+		t.Fatal("GetAccount did not decode the expected account")
+	}
+	if discoveryCalls != 2 {
+		t.Errorf("discovery made %d HTTP requests, want 2", discoveryCalls)
+	}
+}
+
 func TestDiscoveryCacheSurvivesFailedRefresh(t *testing.T) {
 	const originalHost = "https://account.example"
 	calls := 0
