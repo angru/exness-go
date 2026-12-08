@@ -152,7 +152,7 @@ func TestTradingSnapshotMessageLimit(t *testing.T) {
 					}
 				} else {
 					var closed *StreamClosed
-					if event.Snapshot != nil || !errors.As(err, &closed) || closed.Code != websocket.StatusMessageTooBig {
+					if event.Snapshot != nil || !errors.As(err, &closed) || closed.Code != int(websocket.StatusMessageTooBig) {
 						t.Fatalf("expected only close code 1009, got %+v, %v", event, err)
 					}
 				}
