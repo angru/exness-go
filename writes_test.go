@@ -182,6 +182,89 @@ func TestAllWritesOnTLSWire(t *testing.T) {
 	}
 }
 
+func TestOpenPositionUsesRefreshedDiscoveryHost(t *testing.T) {
+	var discoveryCalls, staleRequests, refreshedRequests atomic.Int32
+	var useRefreshedHost atomic.Bool
+	pub, err := hex.DecodeString(testPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshedRequests.Add(1)
+		if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/trading/accounts/123456/positions" {
+			t.Error("unexpected method or path on refreshed host")
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("EXN-IDEMPOTENCY-KEY") != writeKey {
+			t.Error("incorrect idempotency key on refreshed host")
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		payload, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("EXN-DATA"))
+		sig, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("EXN-SIGN"))
+		if !ed25519.Verify(pub, payload, sig) {
+			t.Error("invalid signature on refreshed host")
+		}
+		var meta signedPayload
+		hash := sha256.Sum256(body)
+		if json.Unmarshal(payload, &meta) != nil || meta.Method != r.Method ||
+			meta.Path != r.URL.RequestURI() || meta.BodyHash != base64.RawURLEncoding.EncodeToString(hash[:]) ||
+			meta.IdempotencyKey != writeKey {
+			t.Error("signed payload does not match the request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted", "client_request_id": writeKey})
+	}))
+	defer refreshed.Close()
+
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/trading/access-point" {
+			staleRequests.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		discoveryCalls.Add(1)
+		host := "https://" + r.Host
+		if useRefreshedHost.Load() {
+			host = refreshed.URL
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	defer initial.Close()
+	c := tlsClient(t, initial, time.Second)
+	ctx := t.Context()
+	if host, err := c.Discover(ctx, false); err != nil || host != initial.URL {
+		t.Fatalf("initial Discover = %q, %v; want %q and no error", host, err, initial.URL)
+	}
+	useRefreshedHost.Store(true)
+	if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+		t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+	}
+
+	ack, err := c.OpenPosition(ctx, openRequest(t), writeKey)
+	if got := staleRequests.Load(); got != 0 {
+		t.Errorf("initial host received %d non-discovery requests, want 0", got)
+	}
+	if got := refreshedRequests.Load(); got != 1 {
+		t.Errorf("refreshed host received %d requests, want 1", got)
+	}
+	if got := discoveryCalls.Load(); got != 2 {
+		t.Errorf("discovery received %d requests, want 2", got)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack == nil || ack.Status != "accepted" || ack.ClientRequestID == nil || *ack.ClientRequestID != writeKey {
+		t.Fatal("expected an accepted ACK with the supplied idempotency key")
+	}
+}
+
 func TestWriteFailuresAreSingleAttempt(t *testing.T) {
 	for _, mode := range []string{"400", "401", "403", "404", "409", "422", "429", "408", "500", "503", "307", "200", "bad_ack", "wrong_key", "oversize", "transport", "missing_id"} {
 		t.Run(mode, func(t *testing.T) {
