@@ -164,11 +164,6 @@ func streamMessages[T any](c *Client, ctx context.Context, endpoint string, opti
 				fail(&TransportError{cause: err})
 				return
 			}
-			host, err := c.Discover(ctx, false)
-			if err != nil {
-				fail(err)
-				return
-			}
 			var nonce [16]byte
 			if _, err := rand.Read(nonce[:]); err != nil {
 				fail(&TransportError{cause: err})
@@ -182,6 +177,11 @@ func streamMessages[T any](c *Client, ctx context.Context, endpoint string, opti
 			}
 			if int64(len(data)) > options.MaxMessageBytes {
 				fail(errors.New("subscription exceeds MaxMessageBytes"))
+				return
+			}
+			host, err := c.Discover(ctx, false)
+			if err != nil {
+				fail(err)
 				return
 			}
 			connected, stopped, err := streamConnection(c, ctx, host+path, path, data, decoderFactory(requestID), options, yield)

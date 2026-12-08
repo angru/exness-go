@@ -840,7 +840,7 @@ func TestTickOpenTimeout(t *testing.T) {
 }
 
 func TestTickDialRetryAndSubscriptionLimit(t *testing.T) {
-	for _, mode := range []string{"dial", "subscription-limit", "discovery", "canceled"} {
+	for _, mode := range []string{"dial", "subscription-limit", "subscription-at-limit", "discovery", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			calls, discovery, gaps, failures := 0, 0, 0, 0
 			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
@@ -855,16 +855,27 @@ func TestTickDialRetryAndSubscriptionLimit(t *testing.T) {
 				return nil, io.ErrUnexpectedEOF
 			})
 			options := TickStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}
-			if mode == "subscription-limit" {
-				options.MaxMessageBytes = 1
+			instruments := []string{"EURUSD"}
+			if mode == "subscription-limit" || mode == "subscription-at-limit" {
+				data, _, err := tickSubscription(instruments, strings.Repeat("0", 32))
+				if err != nil {
+					t.Fatal(err)
+				}
+				options.MaxMessageBytes = int64(len(data))
+				if mode == "subscription-limit" {
+					options.MaxMessageBytes--
+				}
 			}
 			ctx, cancel := context.WithCancel(tickContext(t))
 			defer cancel()
 			if mode == "canceled" {
 				cancel()
 			}
-			for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, options) {
+			for event, err := range c.StreamTicks(ctx, instruments, options) {
 				if err != nil {
+					if mode == "subscription-limit" && (err.Error() != "subscription exceeds MaxMessageBytes" || event.Gap != nil || event.Tick != nil) {
+						t.Fatalf("unexpected subscription limit result: event=%+v err=%v", event, err)
+					}
 					failures++
 					continue
 				}
@@ -874,10 +885,10 @@ func TestTickDialRetryAndSubscriptionLimit(t *testing.T) {
 				gaps++
 			}
 			wantCalls, wantGaps, wantDiscovery := 0, 0, 1
-			if mode == "dial" {
+			if mode == "dial" || mode == "subscription-at-limit" {
 				wantCalls, wantGaps = 2, 1
 			}
-			if mode == "canceled" {
+			if mode == "canceled" || mode == "subscription-limit" {
 				wantDiscovery = 0
 			}
 			if calls != wantCalls || gaps != wantGaps || discovery != wantDiscovery || failures != 1 {
