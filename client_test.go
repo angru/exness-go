@@ -495,6 +495,21 @@ func TestGetAccountUsesRefreshedDiscoveryHost(t *testing.T) {
 }
 
 func TestDiscoveryCacheSurvivesFailedRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{"different account", `{"access_point":"https://other.example","account_id":"99"}`},
+		{"invalid port", `{"access_point":"https://other.example:65536","account_id":"123456"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testDiscoveryCacheSurvivesFailedRefresh(t, tt.body)
+		})
+	}
+}
+
+func testDiscoveryCacheSurvivesFailedRefresh(t *testing.T, refreshBody string) {
+	t.Helper()
 	const originalHost = "https://account.example"
 	calls := 0
 	c := makeClient(t, func(*http.Request) (*http.Response, error) {
@@ -502,7 +517,7 @@ func TestDiscoveryCacheSurvivesFailedRefresh(t *testing.T) {
 		if calls == 1 {
 			return discoveryResponse(), nil
 		}
-		return response(http.StatusOK, `{"access_point":"https://other.example","account_id":"99"}`), nil
+		return response(http.StatusOK, refreshBody), nil
 	})
 
 	ctx := t.Context()
@@ -537,6 +552,28 @@ func TestConcurrentDiscoveryIsCached(t *testing.T) {
 	wg.Wait()
 	if calls.Load() != 1 {
 		t.Fatalf("discovery called %d times", calls.Load())
+	}
+}
+
+func TestBaseURLPort(t *testing.T) {
+	for _, tt := range []struct {
+		url  string
+		want string
+	}{
+		{"https://host:0", ""},
+		{"https://host:65536", ""},
+		{"https://host:", ""},
+		{"https://host:1", "https://host:1"},
+		{"https://host:65535", "https://host:65535"},
+		{"https://[::1]:65535/", "https://[::1]:65535"},
+		{"https://[::1]", "https://[::1]"},
+	} {
+		t.Run(tt.url, func(t *testing.T) {
+			got, err := baseURL(tt.url)
+			if got != tt.want || (err != nil) != (tt.want == "") {
+				t.Errorf("baseURL(%q) = %q, %v; want origin %q (empty on error)", tt.url, got, err, tt.want)
+			}
+		})
 	}
 }
 

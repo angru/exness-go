@@ -79,6 +79,12 @@ func baseURL(value string) (string, error) {
 		strings.Contains(value, "#") || u.Opaque != "" || u.RawPath != "" {
 		return "", errors.New("API host must be an HTTPS origin without credentials, path or query")
 	}
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return "", errors.New("API host port must be in the range 1–65535")
+		}
+	}
 	return strings.TrimSuffix(u.String(), "/"), nil
 }
 
