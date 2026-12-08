@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -195,6 +196,73 @@ func TestPaginationBothResources(t *testing.T) {
 			}
 			if calls != 2 || count != 1 {
 				t.Fatalf("calls=%d rows=%d", calls, count)
+			}
+		})
+	}
+}
+
+func TestPaginationContinuesAfterEmptyPage(t *testing.T) {
+	const cursor = "opaque+/= &%?Ж"
+	for _, tt := range []struct {
+		kind string
+		id   string
+	}{
+		{"orders", "1002"},
+		{"deals", "3001"},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			var fixture struct {
+				Items json.RawMessage `json:"items"`
+			}
+			if err := json.Unmarshal(readFixture(t, tt.kind), &fixture); err != nil {
+				t.Fatal(err)
+			}
+			historyCalls := 0
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Host + r.URL.Path {
+				case "gateway.example/v1/trading/access-point":
+					return discoveryResponse(), nil
+				case "account.example/v1/history/accounts/123456/" + tt.kind:
+					historyCalls++
+					switch historyCalls {
+					case 1:
+						return response(http.StatusOK, `{"items":[],"has_more":true,"next_cursor":"`+cursor+`"}`), nil
+					case 2:
+						want := url.Values{"cursor": {cursor}, "limit": {"20"}}
+						if got := r.URL.Query(); !reflect.DeepEqual(got, want) {
+							t.Fatalf("second request query = %v, want %v", got, want)
+						}
+						return response(http.StatusOK, `{"items":`+string(fixture.Items)+`,"has_more":false}`), nil
+					}
+				}
+				t.Fatal("unexpected request")
+				return nil, nil
+			})
+
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			end := start.AddDate(0, 0, 2)
+			query := HistoryQuery{From: &start, To: &end, Instrument: "EURUSD", Limit: 20}
+			var ids []string
+			if tt.kind == "orders" {
+				for item, err := range c.IterOrdersHistory(t.Context(), OrderHistoryQuery{query, OrderFilled}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					ids = append(ids, item.Order.OrderID)
+				}
+			} else {
+				for item, err := range c.IterDealsHistory(t.Context(), DealHistoryQuery{query, DealBalance}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					ids = append(ids, item.Deal.DealID)
+				}
+			}
+			if want := []string{tt.id}; !reflect.DeepEqual(ids, want) {
+				t.Fatalf("result IDs = %v, want %v", ids, want)
+			}
+			if historyCalls != 2 {
+				t.Fatalf("history requests = %d, want 2", historyCalls)
 			}
 		})
 	}
