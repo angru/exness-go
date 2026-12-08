@@ -138,6 +138,81 @@ func TestTickStreamHandshakePartialDataAndEarlyBreak(t *testing.T) {
 	awaitSignal(t, closed)
 }
 
+func TestTickStreamUsesRefreshedDiscoveryHost(t *testing.T) {
+	ctx := tickContext(t)
+	var discoveryCalls, refreshedConnections atomic.Int32
+	closed := make(chan error, 1)
+	refreshed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshedConnections.Add(1)
+		if r.URL.Path != "/v1/server-events/accounts/123456/ws/ticks" {
+			t.Errorf("unexpected refreshed host request path: %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := writeTick(ctx, conn); err != nil {
+			t.Error(err)
+			return
+		}
+		closed <- conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer refreshed.Close()
+
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/trading/access-point" {
+			t.Errorf("unexpected initial host request path: %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		host := refreshed.URL
+		if discoveryCalls.Add(1) == 1 {
+			host = "https://" + r.Host
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	defer initial.Close()
+	c := tlsClient(t, initial, time.Second)
+
+	if host, err := c.Discover(ctx, false); err != nil || host != initial.URL {
+		t.Fatalf("initial Discover = %q, %v; want %q and no error", host, err, initial.URL)
+	}
+	if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+		t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+	}
+
+	ticks := 0
+	for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, TickStreamOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.Gap != nil || event.Tick == nil || event.Tick.Bid == nil || *event.Tick.Bid != 1.08321 {
+			t.Fatal("expected the tick from the refreshed host")
+		}
+		ticks++
+	}
+	if ticks != 1 {
+		t.Fatalf("received %d ticks, want 1", ticks)
+	}
+	if calls := refreshedConnections.Load(); calls != 1 {
+		t.Errorf("refreshed host received %d requests, want 1", calls)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery made %d HTTP requests, want 2", calls)
+	}
+	if err := awaitError(t, closed); err != nil {
+		t.Errorf("normal WebSocket close: %v", err)
+	}
+}
+
 func TestTickStreamReconnectBudgetAndGap(t *testing.T) {
 	var mu sync.Mutex
 	ids := make(map[string]bool)
