@@ -705,3 +705,109 @@ func TestAccountStateStreamUsesRefreshedDiscoveryHost(t *testing.T) {
 		t.Errorf("normal WebSocket close: %v", err)
 	}
 }
+
+func TestInstrumentReconnectUsesRefreshedDiscoveryHost(t *testing.T) {
+	ctx := tickContext(t)
+	names := []string{"EURUSD", "XAUUSD"}
+	var discoveryCalls, initialRequests, refreshedRequests atomic.Int32
+	initialIDs, refreshedIDs := make(chan string, 1), make(chan string, 1)
+	closed := make(chan error, 1)
+
+	serveInstrument := func(requests *atomic.Int32, ids chan<- string, frame []byte, normalClose bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) != 1 || r.URL.Path != "/v1/server-events/accounts/123456/ws/events" {
+				t.Errorf("unexpected stream request: %q", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Errorf("accept stream: %v", err)
+				return
+			}
+			defer conn.CloseNow()
+			messageType, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Errorf("read subscription: %v", err)
+				return
+			}
+			var payload struct {
+				ID        string `json:"id"`
+				Subscribe struct {
+					Event       string   `json:"event"`
+					Instruments []string `json:"instruments"`
+				} `json:"subscribe"`
+			}
+			if messageType != websocket.MessageText || json.Unmarshal(data, &payload) != nil ||
+				payload.ID == "" || payload.Subscribe.Event != "instruments" || !slices.Equal(payload.Subscribe.Instruments, names) {
+				t.Error("invalid instruments subscription")
+				return
+			}
+			ids <- payload.ID
+			if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+				t.Errorf("write instrument event: %v", err)
+				return
+			}
+			if normalClose {
+				closed <- conn.Close(websocket.StatusNormalClosure, "")
+			}
+		}
+	}
+
+	refreshed := httptest.NewTLSServer(serveInstrument(&refreshedRequests, refreshedIDs, readFixture(t, "instrument_del"), true))
+	t.Cleanup(refreshed.Close)
+	serveInitial := serveInstrument(&initialRequests, initialIDs, readFixture(t, "instrument_new"), false)
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/trading/access-point" {
+			serveInitial(w, r)
+			return
+		}
+		host := refreshed.URL
+		if discoveryCalls.Add(1) == 1 {
+			host = "https://" + r.Host
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	t.Cleanup(initial.Close)
+	c := tlsClient(t, initial, time.Second)
+
+	var got []string
+	for event, err := range c.StreamInstruments(ctx, slices.Clone(names), ServerStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Instrument != nil && event.Gap == nil:
+			got = append(got, event.Instrument.Action)
+		case event.Gap != nil && event.Instrument == nil:
+			if event.Gap.ReconnectAttempt != 1 {
+				t.Fatalf("unexpected reconnect attempt: %d", event.Gap.ReconnectAttempt)
+			}
+			got = append(got, "gap")
+			if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+				t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+			}
+		default:
+			t.Fatal("expected exactly one instrument event variant")
+		}
+	}
+	want := []string{"new", "gap", "del"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+	if first, second := initialRequests.Load(), refreshedRequests.Load(); first != 1 || second != 1 {
+		t.Errorf("stream requests = (%d, %d), want (1, 1)", first, second)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery requests = %d, want 2", calls)
+	}
+	if len(initialIDs) != 1 || len(refreshedIDs) != 1 {
+		t.Fatal("expected an instruments subscription on each server")
+	}
+	if <-initialIDs == <-refreshedIDs {
+		t.Error("expected a fresh instruments subscription ID on the refreshed host")
+	}
+	if err := awaitError(t, closed); err != nil {
+		t.Errorf("normal WebSocket close: %v", err)
+	}
+}
