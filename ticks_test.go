@@ -317,7 +317,12 @@ func TestTickHandshakeFailureAndNoRedirect(t *testing.T) {
 			}))
 			defer server.Close()
 			c := tlsClient(t, server, time.Second)
-			for _, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, TickStreamOptions{MaxReconnects: 2}) {
+			results := 0
+			for event, err := range c.StreamTicks(tickContext(t), []string{"EURUSD"}, TickStreamOptions{MaxReconnects: 2}) {
+				results++
+				if event.Tick != nil || event.Gap != nil {
+					t.Fatal("handshake failure yielded a tick or gap")
+				}
 				if status == 101 {
 					var protocol *ProtocolError
 					if !errors.As(err, &protocol) {
@@ -329,6 +334,9 @@ func TestTickHandshakeFailureAndNoRedirect(t *testing.T) {
 				if !errors.As(err, &api) || api.StatusCode != status || api.RetryAfter != "10" {
 					t.Fatalf("wrong handshake error %v", err)
 				}
+			}
+			if results != 1 {
+				t.Errorf("handshake yielded %d results, want 1", results)
 			}
 			if calls.Load() != 1 || forwarded.Load() != 0 {
 				t.Fatal("handshake retried or credentials forwarded")
