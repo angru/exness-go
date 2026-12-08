@@ -269,6 +269,94 @@ func TestPaginationContinuesAfterEmptyPage(t *testing.T) {
 	}
 }
 
+func TestPaginationUsesRefreshedDiscoveryHost(t *testing.T) {
+	const cursor = "opaque+/= &%?Ж"
+	const refreshedHost = "account-refreshed.example"
+	const secondID = "4001"
+	for _, tt := range []struct {
+		kind, firstID, fixtureCursor, filter, value string
+	}{
+		{"orders", "1002", cursor, "order_state", string(OrderFilled)},
+		{"deals", "3001", "next-page", "deal_type", string(DealBalance)},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			fixture := string(readFixture(t, tt.kind))
+			firstPage := strings.Replace(fixture, `"`+tt.fixtureCursor+`"`, `"`+cursor+`"`, 1)
+			secondPage := strings.NewReplacer(
+				`"has_more": true`, `"has_more": false`,
+				`"next_cursor": "`+tt.fixtureCursor+`"`, `"next_cursor": null`,
+				`"`+tt.firstID+`"`, `"`+secondID+`"`,
+			).Replace(fixture)
+			ctx := t.Context()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			end := start.AddDate(0, 0, 2)
+			query := HistoryQuery{From: &start, To: &end, Instrument: "EURUSD", Limit: 20}
+			discoveryPath := "gateway.example/v1/trading/access-point"
+			discoveryQuery := url.Values{"account_id": {"123456"}}
+			historyPath := "/v1/history/accounts/123456/" + tt.kind
+			requests := []struct {
+				target string
+				query  url.Values
+				reply  *http.Response
+			}{
+				{discoveryPath, discoveryQuery, discoveryResponse()},
+				{"account.example" + historyPath, url.Values{
+					"from": {start.Format(time.RFC3339)}, "to": {end.Format(time.RFC3339)},
+					"instrument": {"EURUSD"}, "limit": {"20"}, tt.filter: {tt.value},
+				}, response(http.StatusOK, firstPage)},
+				{discoveryPath, discoveryQuery, response(http.StatusOK, `{"access_point":"https://`+refreshedHost+`","account_id":"123456"}`)},
+				{refreshedHost + historyPath, url.Values{"cursor": {cursor}, "limit": {"20"}}, response(http.StatusOK, secondPage)},
+			}
+			calls := 0
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				if calls >= len(requests) {
+					t.Fatal("unexpected extra request")
+				}
+				want := requests[calls]
+				calls++
+				if target := r.URL.Host + r.URL.Path; r.URL.Scheme != "https" || target != want.target {
+					t.Fatalf("request %d = %s://%s, want https://%s", calls, r.URL.Scheme, target, want.target)
+				}
+				if got := r.URL.Query(); !reflect.DeepEqual(got, want.query) {
+					t.Fatalf("request %d query = %v, want %v", calls, got, want.query)
+				}
+				return want.reply, nil
+			})
+
+			var ids []string
+			yielded := func(id string) {
+				ids = append(ids, id)
+				if len(ids) == 1 {
+					if host, err := c.Discover(ctx, true); err != nil || host != "https://"+refreshedHost {
+						t.Fatalf("refresh = %q, %v; want https://%s and no error", host, err, refreshedHost)
+					}
+				}
+			}
+			if tt.kind == "orders" {
+				for item, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{query, OrderFilled}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					yielded(item.Order.OrderID)
+				}
+			} else {
+				for item, err := range c.IterDealsHistory(ctx, DealHistoryQuery{query, DealBalance}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					yielded(item.Deal.DealID)
+				}
+			}
+			if want := []string{tt.firstID, secondID}; !reflect.DeepEqual(ids, want) {
+				t.Errorf("result IDs = %v, want %v", ids, want)
+			}
+			if calls != len(requests) {
+				t.Errorf("requests = %d, want %d", calls, len(requests))
+			}
+		})
+	}
+}
+
 func TestPaginationRejectsInconsistentSecondPage(t *testing.T) {
 	for _, tt := range []struct {
 		kind       string
