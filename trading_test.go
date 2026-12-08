@@ -108,16 +108,71 @@ func TestTradingReconnectBoundary(t *testing.T) {
 	}
 }
 
-func TestTradingReconnectAcceptsEmptySnapshot(t *testing.T) {
-	snapshot := readFixture(t, "trading_snapshot")
-	emptySnapshot := []byte(`{
+const emptyTradingSnapshot = `{
 		"event_type": "trading_state_snapshot",
 		"payload": {
 			"account_state": {"balance": "100.00", "equity": "100.00", "used_margin": "0.00"},
 			"orders": [],
 			"positions": []
 		}
-	}`)
+	}`
+
+func TestTradingAcceptsSecondSnapshotOnSameConnection(t *testing.T) {
+	frames := [][]byte{
+		readFixture(t, "trading_snapshot"),
+		[]byte(emptyTradingSnapshot),
+		readFixture(t, "transaction_rejected"),
+	}
+	var subscriptions atomic.Int32
+	c := streamTestClient(t, "events", func(ctx context.Context, conn *websocket.Conn, _ string) {
+		subscriptions.Add(1)
+		for _, frame := range frames {
+			if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+				t.Errorf("write trading frame: %v", err)
+				return
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+
+	var got []string
+	for event, err := range c.StreamTrading(tickContext(t), TradingStreamOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Transaction == nil && event.Gap == nil:
+			snapshot := event.Snapshot
+			switch {
+			case len(snapshot.Positions) > 0 && len(snapshot.Orders) > 0:
+				got = append(got, "populated snapshot")
+			case len(snapshot.Positions) == 0 && len(snapshot.Orders) == 0 && snapshot.AccountState.Balance.String() == "100.00":
+				got = append(got, "empty snapshot")
+			default:
+				t.Fatal("unexpected snapshot contents")
+			}
+		case event.Transaction != nil && event.Snapshot == nil && event.Gap == nil:
+			transaction := event.Transaction
+			if transaction.Status == nil || *transaction.Status != "rejected" || transaction.ErrorMessage == nil || *transaction.ErrorMessage != "SYNTHETIC_REJECTION" {
+				t.Fatal("expected a rejected transaction")
+			}
+			got = append(got, "rejected transaction")
+		default:
+			t.Fatal("expected a trading snapshot or transaction without a gap")
+		}
+	}
+	want := []string{"populated snapshot", "empty snapshot", "rejected transaction"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if count := subscriptions.Load(); count != 1 {
+		t.Errorf("subscriptions = %d, want 1", count)
+	}
+}
+
+func TestTradingReconnectAcceptsEmptySnapshot(t *testing.T) {
+	snapshot := readFixture(t, "trading_snapshot")
+	emptySnapshot := []byte(emptyTradingSnapshot)
 	rejected := readFixture(t, "transaction_rejected")
 	var calls atomic.Int32
 	c := streamTestClient(t, "events", func(ctx context.Context, conn *websocket.Conn, _ string) {
