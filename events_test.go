@@ -149,6 +149,51 @@ func TestServerSubscriptionsRecoveryAndFixtures(t *testing.T) {
 	}
 }
 
+func TestHMRAcceptsSecondSnapshotOnSameConnection(t *testing.T) {
+	frames := [][]byte{
+		readFixture(t, "hmr_snapshot"),
+		readFixture(t, "hmr_empty_snapshot"),
+		readFixture(t, "hmr_update"),
+	}
+	var calls atomic.Int32
+	c := subscriptionTestClient(t, "events", "hmr", []string{"EURUSD"}, func(ctx context.Context, conn *websocket.Conn, _ string) {
+		calls.Add(1)
+		for _, frame := range frames {
+			if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+				t.Errorf("write HMR fixture: %v", err)
+				return
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+
+	var got []string
+	for event, err := range c.StreamHMR(tickContext(t), []string{"EURUSD"}, ServerStreamOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Update == nil && event.Gap == nil:
+			if len(event.Snapshot.Periods) == 0 {
+				got = append(got, "empty snapshot")
+			} else {
+				got = append(got, "snapshot")
+			}
+		case event.Update != nil && event.Snapshot == nil && event.Gap == nil:
+			got = append(got, "update")
+		default:
+			t.Fatal("expected an HMR snapshot or update without a gap")
+		}
+	}
+	want := []string{"snapshot", "empty snapshot", "update"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if count := calls.Load(); count != 1 {
+		t.Errorf("subscriptions = %d, want 1", count)
+	}
+}
+
 func TestHMRReconnectRequiresSnapshot(t *testing.T) {
 	var calls atomic.Int32
 	c := subscriptionTestClient(t, "events", "hmr", []string{"EURUSD"}, func(ctx context.Context, conn *websocket.Conn, _ string) {
