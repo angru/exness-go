@@ -541,10 +541,22 @@ func TestWriteCancellationAndLostAckOnTLS(t *testing.T) {
 					t.Fatalf("lost cancellation or unknown outcome: %v", err)
 				}
 			} else {
-				_, err := c.OpenPosition(ctx, openRequest(t), writeKey)
+				ack, err := c.OpenPosition(ctx, openRequest(t), writeKey)
 				var unknown *UnknownOutcomeError
 				if !errors.As(err, &unknown) {
 					t.Fatalf("missing unknown outcome: %v", err)
+				}
+				if mode == "truncated" {
+					if ack != nil {
+						t.Error("unexpected ACK from truncated response")
+					}
+					var transport *TransportError
+					if !errors.As(unknown, &transport) {
+						t.Errorf("missing transport error in unknown outcome: %v", err)
+					}
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Errorf("missing unexpected EOF: %v", err)
+					}
 				}
 			}
 			if writes.Load() != 1 {
