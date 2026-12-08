@@ -516,6 +516,71 @@ func TestTickHandshakeFailureAndNoRedirect(t *testing.T) {
 	}
 }
 
+func TestTickHandshakeCancellation(t *testing.T) {
+	for _, mode := range []string{"cancel-context", "close-client"} {
+		t.Run(mode, func(t *testing.T) {
+			entered, released := make(chan struct{}), make(chan struct{})
+			var handshakes atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/trading/access-point":
+					_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host})
+				case "/v1/server-events/accounts/123456/ws/ticks":
+					if handshakes.Add(1) == 1 {
+						defer close(released)
+						close(entered)
+					}
+					<-r.Context().Done()
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			defer server.CloseClientConnections()
+			c := tlsClient(t, server, time.Second)
+			ctx, cancel := context.WithCancel(tickContext(t))
+			defer cancel()
+
+			done := make(chan struct{})
+			var results, ticks, gaps int
+			var streamErr error
+			go func() {
+				defer close(done)
+				for event, err := range c.StreamTicks(ctx, []string{"EURUSD"}, TickStreamOptions{
+					MaxReconnects: 2,
+				}) {
+					results++
+					streamErr = err
+					if event.Tick != nil {
+						ticks++
+					}
+					if event.Gap != nil {
+						gaps++
+					}
+				}
+			}()
+
+			awaitSignal(t, entered)
+			if mode == "cancel-context" {
+				cancel()
+			} else {
+				c.Close()
+			}
+			awaitSignal(t, released)
+			awaitSignal(t, done)
+			if results != 1 || !errors.Is(streamErr, context.Canceled) {
+				t.Errorf("got %d results with final error %v, want one cancellation error", results, streamErr)
+			}
+			if ticks != 0 || gaps != 0 {
+				t.Errorf("got %d ticks and %d gaps, want none", ticks, gaps)
+			}
+			if got := handshakes.Load(); got != 1 {
+				t.Errorf("got %d handshake requests, want 1", got)
+			}
+		})
+	}
+}
+
 func TestTickCancellationAndClientClose(t *testing.T) {
 	for _, mode := range []string{"cancel-read", "close-read", "close-paused", "cancel-backoff", "break-gap"} {
 		t.Run(mode, func(t *testing.T) {
