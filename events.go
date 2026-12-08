@@ -113,10 +113,11 @@ func (c *Client) StreamHMR(ctx context.Context, instruments []string, options Se
 func eventSubscription(event string, names []string) func(string) ([]byte, error) {
 	return func(id string) ([]byte, error) {
 		if event != "account_state" {
-			if _, _, err := tickSubscription(names, id); err != nil {
+			instruments, err := validateSubscriptionInstruments(names)
+			if err != nil {
 				return nil, err
 			}
-			if slices.Contains(names, "all") && (event != "instruments" || len(names) != 1) {
+			if instruments["all"] && (event != "instruments" || len(names) != 1) {
 				return nil, errors.New("all is allowed only as the sole instruments subscription name")
 			}
 		}

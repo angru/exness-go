@@ -59,16 +59,24 @@ func decodeTick(data []byte, instruments map[string]bool, requestID string) (*Ti
 	return &tick, nil
 }
 
-func tickSubscription(instruments []string, requestID string) ([]byte, map[string]bool, error) {
+func validateSubscriptionInstruments(instruments []string) (map[string]bool, error) {
 	if len(instruments) == 0 {
-		return nil, nil, errors.New("provide a nonempty instrument list")
+		return nil, errors.New("provide a nonempty instrument list")
 	}
 	names := make(map[string]bool, len(instruments))
 	for _, name := range instruments {
 		if !instrumentPattern.MatchString(name) || names[name] {
-			return nil, nil, errors.New("invalid or duplicate instrument")
+			return nil, errors.New("invalid or duplicate instrument")
 		}
 		names[name] = true
+	}
+	return names, nil
+}
+
+func tickSubscription(instruments []string, requestID string) ([]byte, map[string]bool, error) {
+	names, err := validateSubscriptionInstruments(instruments)
+	if err != nil {
+		return nil, nil, err
 	}
 	payload := struct {
 		ID        string `json:"id"`
