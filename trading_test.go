@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -116,6 +118,115 @@ const emptyTradingSnapshot = `{
 			"positions": []
 		}
 	}`
+
+func TestTradingReconnectUsesRefreshedDiscovery(t *testing.T) {
+	ctx := tickContext(t)
+	snapshot := readFixture(t, "trading_snapshot")
+	transaction := readFixture(t, "transaction_rejected")
+	var initialConnections, refreshedConnections, discoveryCalls atomic.Int32
+	initialIDs, refreshedIDs := make(chan string, 1), make(chan string, 1)
+
+	serveTrading := func(connections *atomic.Int32, ids chan<- string, code websocket.StatusCode, frames ...[]byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/server-events/accounts/123456/ws/events" {
+				t.Errorf("unexpected stream path: %q", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			if connections.Add(1) != 1 {
+				http.Error(w, "unexpected repeat connection", http.StatusBadRequest)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Errorf("accept stream: %v", err)
+				return
+			}
+			defer conn.CloseNow()
+			messageType, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Errorf("read subscription: %v", err)
+				return
+			}
+			var payload struct {
+				ID        string `json:"id"`
+				Subscribe struct {
+					Event string `json:"event"`
+				} `json:"subscribe"`
+			}
+			if messageType != websocket.MessageText || json.Unmarshal(data, &payload) != nil ||
+				payload.ID == "" || payload.Subscribe.Event != "transactions" {
+				t.Error("invalid transactions subscription")
+				return
+			}
+			ids <- payload.ID
+			for _, frame := range frames {
+				if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+					t.Errorf("write trading frame: %v", err)
+					return
+				}
+			}
+			_ = conn.Close(code, "")
+		}
+	}
+
+	refreshed := httptest.NewTLSServer(serveTrading(&refreshedConnections, refreshedIDs, websocket.StatusNormalClosure, []byte(emptyTradingSnapshot), transaction))
+	t.Cleanup(refreshed.Close)
+	serveInitial := serveTrading(&initialConnections, initialIDs, websocket.StatusServiceRestart, snapshot)
+	initial := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/trading/access-point" {
+			serveInitial(w, r)
+			return
+		}
+		host := refreshed.URL
+		if discoveryCalls.Add(1) == 1 {
+			host = "https://" + r.Host
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_point": host, "account_id": "123456"})
+	}))
+	t.Cleanup(initial.Close)
+	c := tlsClient(t, initial, time.Second)
+
+	var got []string
+	for event, err := range c.StreamTrading(ctx, TradingStreamOptions{MaxReconnects: 1, ReconnectDelay: time.Millisecond}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case event.Snapshot != nil && event.Gap == nil && event.Transaction == nil:
+			got = append(got, "snapshot "+event.Snapshot.AccountState.Balance.String())
+		case event.Gap != nil && event.Snapshot == nil && event.Transaction == nil:
+			if event.Gap.ReconnectAttempt != 1 || event.Gap.CloseCode == nil ||
+				*event.Gap.CloseCode != int(websocket.StatusServiceRestart) {
+				t.Fatalf("unexpected gap: %+v", event.Gap)
+			}
+			got = append(got, "gap")
+			if host, err := c.Discover(ctx, true); err != nil || host != refreshed.URL {
+				t.Fatalf("refreshed Discover = %q, %v; want %q and no error", host, err, refreshed.URL)
+			}
+		case event.Transaction != nil && event.Snapshot == nil && event.Gap == nil:
+			got = append(got, "transaction")
+		default:
+			t.Fatal("expected exactly one trading event variant")
+		}
+	}
+	want := []string{"snapshot 12345678901234567890.123456789", "gap", "snapshot 100.00", "transaction"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	if first, second := initialConnections.Load(), refreshedConnections.Load(); first != 1 || second != 1 {
+		t.Errorf("connections = (%d, %d), want (1, 1)", first, second)
+	}
+	if calls := discoveryCalls.Load(); calls != 2 {
+		t.Errorf("discovery requests = %d, want 2", calls)
+	}
+	if len(initialIDs) != 1 || len(refreshedIDs) != 1 {
+		t.Fatal("expected a transactions subscription on each server")
+	}
+	if <-initialIDs == <-refreshedIDs {
+		t.Error("expected a fresh transactions subscription ID on the refreshed host")
+	}
+}
 
 func TestTradingAcceptsSecondSnapshotOnSameConnection(t *testing.T) {
 	frames := [][]byte{
