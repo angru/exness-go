@@ -238,6 +238,57 @@ func TestCachedDiscoveryDuringRefresh(t *testing.T) {
 	}
 }
 
+func TestCanceledDiscoveryRefreshPreservesCache(t *testing.T) {
+	const oldHost = "https://account.example"
+	const newHost = "https://migrated.example"
+	entered := make(chan struct{})
+	var calls atomic.Int32
+	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+		switch calls.Add(1) {
+		case 1:
+			return discoveryResponse(), nil
+		case 2:
+			close(entered)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		case 3:
+			return response(http.StatusOK, `{"access_point":"`+newHost+`","account_id":"123456"}`), nil
+		default:
+			return nil, errors.New("unexpected discovery request")
+		}
+	})
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	checkDiscovery := func(refresh bool, wantHost string, wantCalls int32) {
+		t.Helper()
+		host, err := c.Discover(ctx, refresh)
+		if err != nil || host != wantHost {
+			t.Fatalf("Discover(refresh=%t) = %q, %v; want %q", refresh, host, err, wantHost)
+		}
+		if got := calls.Load(); got != wantCalls {
+			t.Fatalf("Discover(refresh=%t): request count = %d, want %d", refresh, got, wantCalls)
+		}
+	}
+	checkDiscovery(false, oldHost, 1)
+
+	refreshCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.Discover(refreshCtx, true)
+		result <- err
+	}()
+	awaitSignal(t, entered)
+	cancel()
+	if err := awaitError(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled refresh error = %v, want context.Canceled", err)
+	}
+
+	checkDiscovery(false, oldHost, 2)
+	checkDiscovery(true, newHost, 3)
+	checkDiscovery(false, newHost, 3)
+}
+
 func TestTLSTruncatedResponse(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		connection, buffer, err := w.(http.Hijacker).Hijack()
