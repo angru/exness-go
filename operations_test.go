@@ -443,24 +443,47 @@ func TestWaitCanceledDuringSecondPoll(t *testing.T) {
 }
 
 func TestWaitCallerAndInternalDeadlines(t *testing.T) {
-	reads := 0
-	c := makeClient(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "gateway.example" {
-			return discoveryResponse(), nil
-		}
-		reads++
-		return response(200, string(readFixture(t, "operation_pending"))), nil
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ref := OperationReference{"789", "synthetic-operation-1"}
-	_, err := c.WaitOperation(ctx, ref, OperationWaitOptions{Timeout: 100 * time.Millisecond, PollInterval: time.Minute})
-	var timeout *OperationWaitTimeoutError
-	if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("lost internal timeout with caller deadline: %v", err)
-	}
-	if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.Status != OperationPending || timeout.Attempts != 1 || reads != 1 {
-		t.Fatalf("lost wait state or polled again: timeout=%+v reads=%d", timeout, reads)
+	for _, tc := range []struct {
+		name                       string
+		callerTimeout, waitTimeout time.Duration
+	}{
+		{"internal deadline first", 5 * time.Second, 100 * time.Millisecond},
+		{"caller deadline first", 100 * time.Millisecond, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pending := string(readFixture(t, "operation_pending"))
+				reads := 0
+				c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "gateway.example" {
+						return discoveryResponse(), nil
+					}
+					reads++
+					return response(http.StatusOK, pending), nil
+				})
+				ref := OperationReference{"789", "synthetic-operation-1"}
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
+				defer cancel()
+				result, err := c.WaitOperation(ctx, ref, OperationWaitOptions{
+					Timeout:      tc.waitTimeout,
+					PollInterval: time.Minute,
+				})
+				if elapsed, want := time.Since(start), min(tc.callerTimeout, tc.waitTimeout); elapsed != want {
+					t.Errorf("wait elapsed = %v, want %v", elapsed, want)
+				}
+				var timeout *OperationWaitTimeoutError
+				if result != nil || !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected nil result and wait deadline error, got result=%v err=%v", result, err)
+				}
+				if timeout.Reference != ref || timeout.LastStatus == nil || timeout.LastStatus.Status != OperationPending {
+					t.Errorf("timeout lost the original reference or pending status: %+v", timeout)
+				}
+				if timeout.Attempts != 1 || reads != 1 {
+					t.Errorf("attempts = %d, status requests = %d, want 1 each", timeout.Attempts, reads)
+				}
+			})
+		})
 	}
 }
 
