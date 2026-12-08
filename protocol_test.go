@@ -67,14 +67,36 @@ func TestIteratorReportsLaterFailure(t *testing.T) {
 		if calls == 1 {
 			return response(200, string(readFixture(t, "deals"))), nil
 		}
-		return response(503, `{"code":2,"error_message":"SYSTEM_TEMPORARY_UNAVAILABLE"}`), nil
+		if calls == 2 && r.URL.Query().Get("cursor") != "next-page" {
+			t.Errorf("second request cursor = %q, want next-page", r.URL.Query().Get("cursor"))
+		}
+		return response(http.StatusServiceUnavailable, `{"code":2,"error_message":"SYSTEM_TEMPORARY_UNAVAILABLE"}`), nil
 	})
 	start := time.Now().Add(-time.Hour)
 	rows, failures := 0, 0
-	for _, err := range c.IterDealsHistory(context.Background(), DealHistoryQuery{HistoryQuery: HistoryQuery{From: &start}}) {
+	for item, err := range c.IterDealsHistory(context.Background(), DealHistoryQuery{HistoryQuery: HistoryQuery{From: &start}}) {
 		if err != nil {
+			if rows != 1 || failures != 0 || calls != 2 {
+				t.Fatalf("unexpected error after %d rows, %d failures and %d requests: %v", rows, failures, calls, err)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected *APIError, got %T: %v", err, err)
+			}
+			if apiErr.StatusCode != http.StatusServiceUnavailable {
+				t.Errorf("HTTP status = %d, want 503", apiErr.StatusCode)
+			}
+			if apiErr.Code == nil || *apiErr.Code != 2 {
+				t.Errorf("expected API code 2: %v", apiErr)
+			}
+			if apiErr.ErrorMessage == nil || *apiErr.ErrorMessage != "SYSTEM_TEMPORARY_UNAVAILABLE" {
+				t.Error("expected API message SYSTEM_TEMPORARY_UNAVAILABLE")
+			}
 			failures++
 		} else {
+			if rows != 0 || failures != 0 || calls != 1 || item.Deal.DealID != "3001" {
+				t.Fatalf("unexpected deal %q after %d rows, %d failures and %d requests", item.Deal.DealID, rows, failures, calls)
+			}
 			rows++
 		}
 	}
