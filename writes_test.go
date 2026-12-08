@@ -567,60 +567,64 @@ func TestWriteCancellationAndLostAckOnTLS(t *testing.T) {
 }
 
 func TestOpenPositionRejectsCrossOriginRedirect(t *testing.T) {
-	var redirected atomic.Int32
-	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		redirected.Add(1)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer target.Close()
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var redirected atomic.Int32
+			target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				redirected.Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer target.Close()
 
-	var posts atomic.Int32
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/trading/access-point":
-			_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host})
-		case r.Method == http.MethodPost:
-			posts.Add(1)
-			if r.URL.Path != "/v1/trading/accounts/123456/positions" {
-				t.Errorf("unexpected POST path: %s", r.URL.Path)
+			var posts atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/trading/access-point":
+					_ = json.NewEncoder(w).Encode(map[string]string{"access_point": "https://" + r.Host})
+				case r.Method == http.MethodPost:
+					posts.Add(1)
+					if r.URL.Path != "/v1/trading/accounts/123456/positions" {
+						t.Errorf("unexpected POST path: %s", r.URL.Path)
+					}
+					w.Header().Set("Location", target.URL+r.URL.Path)
+					w.WriteHeader(status)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			transport := server.Client().Transport.(*http.Transport).Clone()
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			roots.AddCert(target.Certificate())
+			transport.TLSClientConfig.RootCAs = roots
+			c, err := NewClient(Config{
+				Credentials:  testCredentials(t),
+				AccountID:    "123456",
+				DiscoveryURL: server.URL,
+				Transport:    transport,
+				Timeout:      2 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			w.Header().Set("Location", target.URL+r.URL.Path)
-			w.WriteHeader(http.StatusTemporaryRedirect)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
+			defer c.Close()
 
-	transport := server.Client().Transport.(*http.Transport).Clone()
-	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
-	roots.AddCert(target.Certificate())
-	transport.TLSClientConfig.RootCAs = roots
-	c, err := NewClient(Config{
-		Credentials:  testCredentials(t),
-		AccountID:    "123456",
-		DiscoveryURL: server.URL,
-		Transport:    transport,
-		Timeout:      2 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-
-	_, err = c.OpenPosition(context.Background(), openRequest(t), writeKey)
-	var unknown *UnknownOutcomeError
-	var api *APIError
-	if !errors.As(err, &unknown) || !errors.As(err, &api) || api.StatusCode != http.StatusTemporaryRedirect {
-		t.Errorf("expected unknown outcome from HTTP 307, got %v", err)
-	}
-	if got := posts.Load(); got != 1 {
-		t.Errorf("primary server received %d POSTs, want 1", got)
-	}
-	if got := redirected.Load(); got != 0 {
-		t.Errorf("redirect target received %d requests, want 0", got)
+			_, err = c.OpenPosition(context.Background(), openRequest(t), writeKey)
+			var unknown *UnknownOutcomeError
+			var api *APIError
+			if !errors.As(err, &unknown) || !errors.As(err, &api) || api.StatusCode != status {
+				t.Errorf("expected unknown outcome from HTTP %d, got %v", status, err)
+			}
+			if got := posts.Load(); got != 1 {
+				t.Errorf("primary server received %d POSTs, want 1", got)
+			}
+			if got := redirected.Load(); got != 0 {
+				t.Errorf("redirect target received %d requests, want 0", got)
+			}
+		})
 	}
 }
 
