@@ -200,6 +200,79 @@ func TestPaginationBothResources(t *testing.T) {
 	}
 }
 
+func TestPaginationRejectsInconsistentSecondPage(t *testing.T) {
+	for _, tt := range []struct {
+		kind       string
+		firstID    string
+		nextCursor string
+	}{
+		{"orders", "1002", "opaque+/= &%?Ж"},
+		{"deals", "3001", "next-page"},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			firstPage := string(readFixture(t, tt.kind))
+			secondPage := strings.NewReplacer(
+				`"has_more": true`, `"has_more": false`,
+				`"`+tt.nextCursor+`"`, `"unused-cursor"`,
+				`"`+tt.firstID+`"`, `"4001"`,
+			).Replace(firstPage)
+			historyCalls := 0
+			c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Host + r.URL.Path {
+				case "gateway.example/v1/trading/access-point":
+					return discoveryResponse(), nil
+				case "account.example/v1/history/accounts/123456/" + tt.kind:
+					historyCalls++
+					switch historyCalls {
+					case 1:
+						return response(http.StatusOK, firstPage), nil
+					case 2:
+						if got := r.URL.Query().Get("cursor"); got != tt.nextCursor {
+							t.Fatalf("second request cursor = %q, want %q", got, tt.nextCursor)
+						}
+						return response(http.StatusOK, secondPage), nil
+					}
+				}
+				t.Fatal("unexpected request")
+				return nil, nil
+			})
+
+			results := 0
+			check := func(id string, err error) {
+				results++
+				switch results {
+				case 1:
+					if id != tt.firstID || err != nil {
+						t.Fatalf("first result = (%q, %v), want (%q, nil)", id, err, tt.firstID)
+					}
+				case 2:
+					var protocol *ProtocolError
+					if id != "" || !errors.As(err, &protocol) || protocol.Message != "Inconsistent or repeated history continuation cursor" {
+						t.Fatalf("second result = (%q, %v), want only a cursor ProtocolError", id, err)
+					}
+				default:
+					t.Fatalf("unexpected result (%q, %v)", id, err)
+				}
+			}
+			ctx := t.Context()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			query := HistoryQuery{From: &start}
+			if tt.kind == "orders" {
+				for item, err := range c.IterOrdersHistory(ctx, OrderHistoryQuery{HistoryQuery: query}) {
+					check(item.Order.OrderID, err)
+				}
+			} else {
+				for item, err := range c.IterDealsHistory(ctx, DealHistoryQuery{HistoryQuery: query}) {
+					check(item.Deal.DealID, err)
+				}
+			}
+			if results != 2 || historyCalls != 2 {
+				t.Fatalf("results=%d history requests=%d, want two of each", results, historyCalls)
+			}
+		})
+	}
+}
+
 func TestPaginationStopsAfterBreak(t *testing.T) {
 	for _, kind := range []string{"orders", "deals"} {
 		t.Run(kind, func(t *testing.T) {
