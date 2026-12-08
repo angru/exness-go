@@ -159,6 +159,60 @@ func TestWaitIdentifierConflictOnSecondPoll(t *testing.T) {
 	})
 }
 
+func TestWaitUsesRefreshedDiscoveryHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const refreshedHost = "account-refreshed.example"
+		const statusPath = "/v1/trading/accounts/123456/operations/789"
+		requests := []struct {
+			host, path, body string
+		}{
+			{"gateway.example", "/v1/trading/access-point?account_id=123456", `{"access_point":"https://account.example","account_id":"123456"}`},
+			{"account.example", statusPath, string(readFixture(t, "operation_pending"))},
+			{"gateway.example", "/v1/trading/access-point?account_id=123456", `{"access_point":"https://` + refreshedHost + `","account_id":"123456"}`},
+			{refreshedHost, statusPath, string(readFixture(t, "operation_confirmed"))},
+		}
+		calls := 0
+		c := makeClient(t, func(r *http.Request) (*http.Response, error) {
+			if calls >= len(requests) {
+				t.Fatalf("unexpected extra request: %s %s", r.Method, r.URL)
+			}
+			want := requests[calls]
+			calls++
+			if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != want.host || r.URL.RequestURI() != want.path {
+				t.Fatalf("request %d = %s %s, want GET https://%s%s", calls, r.Method, r.URL, want.host, want.path)
+			}
+			verifyRequest(t, r)
+			return response(http.StatusOK, want.body), nil
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var result *OperationStatus
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ref := OperationReference{OperationID: "789", ClientRequestID: "synthetic-operation-1"}
+			result, err = c.WaitOperation(ctx, ref, OperationWaitOptions{})
+		}()
+		// Refresh while the waiter is blocked on the timer after the pending response.
+		synctest.Wait()
+		if calls != 2 {
+			t.Fatalf("requests before refresh = %d, want 2", calls)
+		}
+		if host, err := c.Discover(ctx, true); err != nil || host != "https://"+refreshedHost {
+			t.Fatalf("refreshed Discover = %q, %v; want https://%s and no error", host, err, refreshedHost)
+		}
+		<-done
+		if err != nil || result == nil || result.Status != OperationConfirmed {
+			t.Fatalf("unexpected wait outcome: result=%v err=%v", result, err)
+		}
+		if calls != len(requests) {
+			t.Errorf("requests = %d, want %d", calls, len(requests))
+		}
+	})
+}
+
 func TestWaitRateLimitedOnSecondPoll(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const retryAfter = "Wed, 01 Jan 2025 00:01:00 GMT"
